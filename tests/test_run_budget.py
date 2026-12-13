@@ -123,6 +123,10 @@ class ValidateBudgetTest(unittest.TestCase):
             ("+5", (None, run_budget.NOT_A_NUMBER)),
             ("1e3", (None, run_budget.NOT_A_NUMBER)),
             ("1,00", (None, run_budget.NOT_A_NUMBER)),
+            # Full-width and Arabic-Indic "45": the web app's \d takes ASCII
+            # digits only, and Decimal() would read both as 45.
+            ("４５", (None, run_budget.NOT_A_NUMBER)),
+            ("٤٥", (None, run_budget.NOT_A_NUMBER)),
             ("12.5", (None, run_budget.NOT_WHOLE)),
             ("26", (None, run_budget.OUT_OF_RANGE)),
             ("5001", (None, run_budget.OUT_OF_RANGE)),
