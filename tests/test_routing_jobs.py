@@ -656,6 +656,16 @@ class StopRunTest(unittest.TestCase):
             ),
             (stop_answer(401, ""), ""),
             (stop_answer(404, "<html><body>Not Found</body></html>"), ""),
+            # Review C-2: a 409 whose code is not text maps as a refusal
+            # with its message instead of raising.
+            (
+                stop_answer(409, '{"errorCode": {"a": 1}, "errorMessage": "Busy."}'),
+                "Busy.",
+            ),
+            (
+                stop_answer(409, '{"errorCode": ["a"], "errorMessage": "Busy."}'),
+                "Busy.",
+            ),
             (
                 stop_answer(409, '{"errorCode": "Board.Errors.BoardRunHasNotStarted"}'),
                 "",

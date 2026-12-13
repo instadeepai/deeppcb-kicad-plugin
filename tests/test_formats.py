@@ -364,6 +364,8 @@ class OutcomeTextCoverageTest(unittest.TestCase):
         self.assertTrue(
             set(run_card.STOP_LINE_OUTCOMES) <= set(routing_jobs.STOP_OUTCOMES)
         )
+        # The accepted Stop keeps Stop off until a read (review S-2, D-4).
+        self.assertEqual(run_card.STOP_ACCEPTED_OUTCOME, routing_jobs.STOP_ACCEPTED)
         # The panel reloads the board exactly for the outcomes with no line,
         # but never for STOP_STILL_RUNNING, whose line asks to Stop again.
         for outcome in routing_jobs.STOP_OUTCOMES:

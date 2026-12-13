@@ -116,8 +116,8 @@ class BoardStatusPanel(KiCadDockablePanel):
         # Set from the Stop click until _on_stop_done: Stop stays disabled,
         # and a second click sends nothing (AC-3.13, challenge I-6).
         self._stop_in_flight = False
-        # The last Stop's answer, kept while the board reads the status it had
-        # then (run_card.keep_last_stop); the card shows its outcome line.
+        # The last Stop's answer, kept while the run it was sent for goes on
+        # (run_card.keep_last_stop); the card shows its outcome line.
         self._last_stop: Optional[run_card.LastStop] = None
         # The card update_stop_resume_button last painted; the button's click
         # dispatches on it, so the click follows the label on screen even
@@ -670,7 +670,8 @@ class BoardStatusPanel(KiCadDockablePanel):
         try:
             if response.success and response.board:
                 self.deeppcb_board = response.board
-                # Once the status moved, the last Stop's line is gone for good.
+                # Once the run stopped, ended or gave way to another, the last
+                # Stop's line is gone for good.
                 self._last_stop = run_card.keep_last_stop(
                     self._last_stop, self.deeppcb_board
                 )
@@ -861,7 +862,6 @@ class BoardStatusPanel(KiCadDockablePanel):
         if self._stop_in_flight:
             return
         self._stop_in_flight = True
-        self.update_stop_resume_button()
         client = self.client
         board_id = self.board_id
         self._run_on_worker(
@@ -873,24 +873,26 @@ class BoardStatusPanel(KiCadDockablePanel):
             self._on_stop_done,
             auto_revision,
         )
+        # After the worker starts, so a repaint that raises cannot leave the
+        # flag set: _on_stop_done, posted from the worker's finally, runs
+        # after this handler returns and clears it (review C-3).
+        self.update_stop_resume_button()
 
     def _on_stop_done(self, auto_revision: Optional[int], result) -> None:
         """The Stop's answer, posted from the worker's finally.
 
-        No modal and no error icon: the outcome shows as the card's line,
-        while the board reads the status the panel knew at the answer
-        (AC-3.8, AC-3.13). An accepted Stop, a run that already ended and a
-        read-back that needs a reload read the board; a Stop still running
-        leaves Stop enabled.
+        No modal and no error icon: the outcome shows as the card's line
+        while the run the panel knew at the answer goes on (AC-3.8,
+        AC-3.13). An accepted Stop, a run that already ended and a read-back
+        that needs a reload read the board; an accepted Stop keeps Stop
+        disabled until that read lands, and a Stop still running leaves Stop
+        enabled.
         """
         if self._is_gone():
             return
         self._stop_in_flight = False
-        board = self.deeppcb_board
-        self._last_stop = run_card.LastStop(
-            result.outcome,
-            result.message,
-            board.board_status if board is not None else None,
+        self._last_stop = run_card.LastStop.from_answer(
+            result.outcome, result.message, self.deeppcb_board
         )
         self.update_stop_resume_button()
         if result.reloads:

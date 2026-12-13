@@ -67,6 +67,9 @@ STOP_LINE_OUTCOMES = (
     "STOP_STILL_RUNNING",
     "STOP_REFUSED",
 )
+# routing_jobs.STOP_ACCEPTED: the server took the Stop, so Stop stays off
+# until a read shows the board moved (review S-2, D-4).
+STOP_ACCEPTED_OUTCOME = "STOP_ACCEPTED"
 
 # The rating prompt opens on a transition into one of these. StopFailed
 # behaves like Stopped (AC-3.10); a Failed run does not ask for a rating.
@@ -99,12 +102,22 @@ class CardLine:
 
 class LastStop(NamedTuple):
     """The panel's last Stop answer: a helpers/routing_jobs.py Stop outcome,
-    the server's message, and the board status the panel knew at the
-    answer."""
+    the server's message, and the board status and newest workflow entry id
+    the panel knew at the answer."""
 
     outcome: str
     message: str
     status: Optional[str]
+    # The run the Stop was sent for (review S-1): a next run adds an entry.
+    workflow_id: Optional[str]
+
+    @staticmethod
+    def from_answer(outcome: str, message: str, board: Any) -> "LastStop":
+        """The answer as the panel stores it, against its last applied read;
+        `board` None before any read."""
+        if board is None:
+            return LastStop(outcome, message, None, None)
+        return LastStop(outcome, message, board.board_status, _run_id(board))
 
 
 @dataclass(frozen=True)
@@ -170,29 +183,56 @@ def run_progress(board: Any, now: datetime) -> Optional[RunProgress]:
     return RunProgress(seconds_left, budget, budget * Decimal(seconds_left) / length)
 
 
-def keep_last_stop(last_stop: Optional[LastStop], board: Any) -> Optional[LastStop]:
-    """`last_stop` while `board` still reads the status it had at the Stop's
-    answer, else None.
+def _run_id(board: Any) -> Optional[str]:
+    """The id of the board's newest workflow entry: a new run adds one."""
+    newest = board.newest_workflow()
+    return newest.id if newest is not None else None
 
-    The panel runs it on every applied board read, so once the status moved
-    an outcome line never comes back: "The run is about to end." stays off
-    the next run on the same board.
+
+def _same_run(board: Any, last_stop: LastStop) -> bool:
+    return _run_id(board) == last_stop.workflow_id
+
+
+def keep_last_stop(last_stop: Optional[LastStop], board: Any) -> Optional[LastStop]:
+    """`last_stop` while `board` reads the run it was sent for still going
+    (Running or ReceivingRevisions, the same newest workflow entry), else
+    None.
+
+    The panel runs it on every applied board read, so once the run stopped,
+    ended or gave way to another an outcome line never comes back: "The run
+    is about to end." stays off the next run on the same board, also when no
+    read caught the gap between the 2 runs (review S-1). A run moving from
+    Running to ReceivingRevisions keeps it (review D-2).
     """
     if last_stop is None or board is None:
         return last_stop
-    return last_stop if board.board_status == last_stop.status else None
+    return last_stop if board.is_running() and _same_run(board, last_stop) else None
 
 
 def _stop_line(board: Any, last_stop: Optional[LastStop]) -> Optional[CardLine]:
-    """The last Stop's outcome line, only while the board status equals the
-    status at its answer and the outcome has a sentence (AC-3.8, AC-3.13)."""
+    """The last Stop's outcome line, only on the run it was sent for and
+    only when the outcome has a sentence (AC-3.8, AC-3.13). card_state asks
+    only for a running card."""
     if (
         last_stop is None
         or last_stop.outcome not in STOP_LINE_OUTCOMES
-        or board.board_status != last_stop.status
+        or not _same_run(board, last_stop)
     ):
         return None
     return CardLine(STOP_LINE, (last_stop.outcome, last_stop.message))
+
+
+def _stop_taken(board: Any, last_stop: Optional[LastStop]) -> bool:
+    """Whether the server took the Stop and the board still reads the status
+    and run of the answer: the read after it has not landed yet (review S-2,
+    D-4). A read that shows any move (StopRequested, ReceivingRevisions, a
+    next run) ends it."""
+    return (
+        last_stop is not None
+        and last_stop.outcome == STOP_ACCEPTED_OUTCOME
+        and board.board_status == last_stop.status
+        and _same_run(board, last_stop)
+    )
 
 
 def card_state(
@@ -207,7 +247,8 @@ def card_state(
     `unreadable` (story 8: the board can no longer be read) gives New Job
     whatever the last read said, also with no read at all. `stop_in_flight`
     keeps Stop disabled from the click until its answer (AC-3.13), and
-    `last_stop` gives the outcome line of the last Stop's answer.
+    `last_stop` gives the outcome line of the last Stop's answer, and keeps
+    Stop disabled after an accepted Stop until a read shows the board moved.
     """
     if unreadable is not None:
         return CardState(None, NEW_JOB, button_enabled=True)
@@ -229,15 +270,16 @@ def card_state(
     if board.is_running():
         # A Stop is only sent on a running card, so its outcome line shows
         # only there: a Stopping or finished card never reads "Try Stop
-        # again".
-        line = _stop_line(board, last_stop)
+        # again". Nor does a card whose next Stop is in flight, under its
+        # disabled Stop (review C-1, D-1); the answer brings the new line.
+        line = None if stop_in_flight else _stop_line(board, last_stop)
         progress = run_progress(board, now)
         if line is None and progress is not None:
             line = CardLine(RUN_LINE, progress)
         return CardState(
             status_word,
             STOP,
-            button_enabled=not stop_in_flight,
+            button_enabled=not stop_in_flight and not _stop_taken(board, last_stop),
             budget_note=_budget(board.budget_workflow()) is not None,
             line=line,
         )

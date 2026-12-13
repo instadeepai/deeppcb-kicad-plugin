@@ -512,12 +512,16 @@ class BoardStopResponse:
         if result.get("success"):
             return BoardStopResponse(status=status, success=True)
         message = result.get("error_message")
+        # A code that is not text (a JSON object, list or number) maps as a
+        # refusal with its message; stop_run looks the code up in a dict
+        # (review C-2).
+        code = result.get("error_code")
         return BoardStopResponse(
             status=status,
             success=False,
             message=message if isinstance(message, str) else "",
             error=result.get("response") or "",
-            error_code=result.get("error_code"),
+            error_code=code if isinstance(code, str) else None,
         )
 
 

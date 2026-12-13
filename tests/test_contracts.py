@@ -476,6 +476,18 @@ class BoardStopResponseTest(unittest.TestCase):
         self.assertEqual(refused.error_code, "Common.Errors.NotAuthorized")
         self.assertEqual(refused.message, "User is not allowed to perform this action")
 
+        # Review C-2: a code that is not text reads None, and the message
+        # stays, so stop_run maps a refusal instead of raising on its lookup.
+        for code in ({"a": 1}, ["a"], 5):
+            with self.subTest(code=code):
+                text = json.dumps({"errorCode": code, "errorMessage": "Refused."})
+                response = contracts.BoardStopResponse.from_result(
+                    confirm_result(409, text)
+                )
+                self.assertFalse(response.success)
+                self.assertIsNone(response.error_code)
+                self.assertEqual(response.message, "Refused.")
+
         # A gateway 504 with no body, and the synthetic answers make_request
         # builds for a timeout or a dead network: no error_code key at all.
         for result in (

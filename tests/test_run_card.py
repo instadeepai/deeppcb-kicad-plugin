@@ -327,7 +327,7 @@ class CardStateTest(unittest.TestCase):
 
         # Story AC: the Stop outcome line beats the run line, and the Paused
         # line beats the Stop outcome line.
-        stop = run_card.LastStop("STOP_STILL_RUNNING", "", "Running")
+        stop = run_card.LastStop("STOP_STILL_RUNNING", "", "Running", "A")
         card = run_card.card_state(running, at(695), last_stop=stop)
         self.assertEqual(
             card.line, run_card.CardLine(run_card.STOP_LINE, ("STOP_STILL_RUNNING", ""))
@@ -368,7 +368,8 @@ class CardStateTest(unittest.TestCase):
         stopping = board("StopRequested", entry(reserved=20.0))
         for last_stop in (
             None,
-            run_card.LastStop("STOP_STILL_RUNNING", "", "StopRequested"),
+            run_card.LastStop("STOP_STILL_RUNNING", "", "StopRequested", "A"),
+            run_card.LastStop("STOP_ACCEPTED", "", "StopRequested", "A"),
         ):
             with self.subTest(last_stop=last_stop):
                 card = run_card.card_state(stopping, at(695), last_stop=last_stop)
@@ -397,18 +398,76 @@ class CardStateTest(unittest.TestCase):
             (done.button_action, done.button_enabled), (run_card.NEW_JOB, True)
         )
 
+    def test_stop_in_flight_hides_last_outcome(self):
+        # AC-3.13, review C-1 and D-1: while the next Stop is in flight the
+        # card shows the run line, never the last answer's "Try Stop again"
+        # under the disabled Stop; the answer brings the new line.
+        running = board("Running", entry(reserved=20.0))
+        for outcome in ("STOP_STILL_RUNNING", "STOP_NOT_STARTED_YET", "STOP_REFUSED"):
+            with self.subTest(outcome=outcome):
+                last_stop = run_card.LastStop(outcome, "Not allowed.", "Running", "A")
+                card = run_card.card_state(
+                    running, at(695), stop_in_flight=True, last_stop=last_stop
+                )
+                self.assertFalse(card.button_enabled)
+                self.assertEqual(
+                    card.line,
+                    run_card.CardLine(
+                        run_card.RUN_LINE, run_card.run_progress(running, at(695))
+                    ),
+                )
+                card = run_card.card_state(running, at(695), last_stop=last_stop)
+                self.assertTrue(card.button_enabled)
+                self.assertEqual(card.line.kind, run_card.STOP_LINE)
+
+    def test_accepted_stop_keeps_stop_disabled(self):
+        # Review S-2, D-4: after an accepted Stop, Stop stays disabled on the
+        # card the panel still holds until a read shows the board moved; the
+        # run line stays, and no other outcome disables Stop.
+        running = board("Running", entry(reserved=20.0))
+        accepted = run_card.LastStop("STOP_ACCEPTED", "", "Running", "A")
+        card = run_card.card_state(running, at(695), last_stop=accepted)
+        self.assertEqual(card.button_action, run_card.STOP)
+        self.assertFalse(card.button_enabled)
+        self.assertEqual(card.line.kind, run_card.RUN_LINE)
+        self.assertTrue(card.budget_note)
+        moved = {
+            "ReceivingRevisions": board("ReceivingRevisions", entry()),
+            "next run": board("Running", entry("A"), entry("B", start=1300)),
+        }
+        for name, read in moved.items():
+            with self.subTest(read=name):
+                card = run_card.card_state(read, at(1400), last_stop=accepted)
+                self.assertTrue(card.button_enabled)
+        for outcome in (
+            "STOP_STILL_RUNNING",
+            "STOP_ALREADY_ENDED",
+            "STOP_RELOAD",
+            "STOP_REFUSED",
+        ):
+            with self.subTest(outcome=outcome):
+                card = run_card.card_state(
+                    running,
+                    at(695),
+                    last_stop=run_card.LastStop(outcome, "", "Running", "A"),
+                )
+                self.assertTrue(card.button_enabled)
+
     def test_stop_line_only_while_status_unchanged(self):
         # Story AC, AC-3.8, AC-3.13: the outcome line shows only while the
-        # board reads the status it had at the answer, so "The run is about
-        # to end." shows on Running and is gone on Done.
-        about_to_end = run_card.LastStop("STOP_ABOUT_TO_END", "", "Running")
+        # run the Stop was sent for goes on (DEV-31), so "The run is about to
+        # end." shows on Running, stays on ReceivingRevisions of the same run
+        # (review D-2) and is gone on Done.
+        about_to_end = run_card.LastStop("STOP_ABOUT_TO_END", "", "Running", "A")
         running = board("Running", entry())
+        stop_line = run_card.CardLine(run_card.STOP_LINE, ("STOP_ABOUT_TO_END", ""))
         card = run_card.card_state(running, at(695), last_stop=about_to_end)
-        self.assertEqual(
-            card.line, run_card.CardLine(run_card.STOP_LINE, ("STOP_ABOUT_TO_END", ""))
-        )
+        self.assertEqual(card.line, stop_line)
         self.assertTrue(card.button_enabled)
-        for status in ("Done", "Stopped", "ReceivingRevisions"):
+        receiving = board("ReceivingRevisions", entry())
+        card = run_card.card_state(receiving, at(695), last_stop=about_to_end)
+        self.assertEqual(card.line, stop_line)
+        for status in ("Done", "Stopped", "StopRequested", "Starting"):
             with self.subTest(status=status):
                 card = run_card.card_state(
                     board(status, entry()), at(695), last_stop=about_to_end
@@ -417,7 +476,7 @@ class CardStateTest(unittest.TestCase):
                     getattr(card.line, "kind", None), run_card.STOP_LINE
                 )
         # The refusal keeps the server's message for formats to show.
-        refused = run_card.LastStop("STOP_REFUSED", "Not allowed.", "Running")
+        refused = run_card.LastStop("STOP_REFUSED", "Not allowed.", "Running", "A")
         card = run_card.card_state(running, at(695), last_stop=refused)
         self.assertEqual(card.line.value, ("STOP_REFUSED", "Not allowed."))
         # An outcome with no sentence shows no line, so a newer answer clears
@@ -427,20 +486,64 @@ class CardStateTest(unittest.TestCase):
                 card = run_card.card_state(
                     running,
                     at(695),
-                    last_stop=run_card.LastStop(outcome, "", "Running"),
+                    last_stop=run_card.LastStop(outcome, "", "Running", "A"),
                 )
                 self.assertEqual(card.line.kind, run_card.RUN_LINE)
 
     def test_stop_line_gone_for_the_next_run(self):
-        # Story AC: the panel drops the last Stop once the status moves, so
-        # the line never comes back on the next run of the same board.
-        about_to_end = run_card.LastStop("STOP_ABOUT_TO_END", "", "Running")
+        # Story AC: the panel drops the last Stop once its run stopped or
+        # ended, so the line never comes back on the next run of the same
+        # board.
+        about_to_end = run_card.LastStop("STOP_ABOUT_TO_END", "", "Running", "A")
         kept = run_card.keep_last_stop(about_to_end, board("Running", entry()))
         self.assertIs(kept, about_to_end)
         self.assertIsNone(run_card.keep_last_stop(kept, board("Done", entry())))
         self.assertIsNone(run_card.keep_last_stop(None, board("Running", entry())))
         # No board read: nothing to compare, the answer stays.
         self.assertIs(run_card.keep_last_stop(about_to_end, None), about_to_end)
+        # Review D-2: the same run moving to ReceivingRevisions keeps it;
+        # StopRequested and Starting drop it.
+        self.assertIs(
+            run_card.keep_last_stop(about_to_end, board("ReceivingRevisions", entry())),
+            about_to_end,
+        )
+        for status in ("StopRequested", "Starting", "Pending"):
+            with self.subTest(status=status):
+                self.assertIsNone(
+                    run_card.keep_last_stop(about_to_end, board(status, entry()))
+                )
+        # Review S-1: the next run reaches Running before any read caught the
+        # gap (a Cooper resume inside one poll interval, or reads that failed
+        # meanwhile). Its newest entry differs, so the answer goes and the
+        # card shows the next run's own line.
+        next_run = board("Running", entry("A"), entry("B", start=1300))
+        self.assertIsNone(run_card.keep_last_stop(about_to_end, next_run))
+        for outcome in ("STOP_ABOUT_TO_END", "STOP_STILL_RUNNING"):
+            with self.subTest(outcome=outcome):
+                card = run_card.card_state(
+                    next_run,
+                    at(1400),
+                    last_stop=run_card.LastStop(outcome, "", "Running", "A"),
+                )
+                self.assertEqual(card.line.kind, run_card.RUN_LINE)
+                self.assertTrue(card.button_enabled)
+
+    def test_last_stop_from_answer(self):
+        # Review S-1: the panel stores the status and the newest workflow
+        # entry id of its last applied read with the answer.
+        read = board("Running", entry("A"), entry("B", start=1300))
+        self.assertEqual(
+            run_card.LastStop.from_answer("STOP_REFUSED", "Not allowed.", read),
+            run_card.LastStop("STOP_REFUSED", "Not allowed.", "Running", "B"),
+        )
+        self.assertEqual(
+            run_card.LastStop.from_answer("STOP_STILL_RUNNING", "", board("Running")),
+            run_card.LastStop("STOP_STILL_RUNNING", "", "Running", None),
+        )
+        self.assertEqual(
+            run_card.LastStop.from_answer("STOP_ACCEPTED", "", None),
+            run_card.LastStop("STOP_ACCEPTED", "", None, None),
+        )
 
 
 class RatingGateTest(unittest.TestCase):
