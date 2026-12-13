@@ -1,0 +1,9 @@
+{
+  "_source": "FR-6 unit fixtures: a balance rounded down to the cent. Read by every module that floors credits.",
+  "cases": [
+    {"value": 0.29, "floor": "0.29"},
+    {"value": 1.13, "floor": "1.13"},
+    {"value": 4.35, "floor": "4.35"},
+    {"value": 44.996, "floor": "44.99"}
+  ]
+}

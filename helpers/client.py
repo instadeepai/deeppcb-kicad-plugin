@@ -26,7 +26,9 @@ from .contracts import (
     BoardStopResponse,
     BoardResumeResponse,
     BoardRatingResponse,
+    ConfirmRunRequest,
     CreditBalanceResponse,
+    RunEstimateResponse,
 )
 
 
@@ -106,15 +108,28 @@ class DeepPCBClient:
             error_code=result.get("error_code"),
         )
 
-    def submit_board(
-        self, board_id: str, timeout: int, job_type: str
-    ) -> BoardSubmitResponse:
-        result = http_helpers.submit_board(
+    def get_run_estimate(
+        self, board_id: str, job_type: str = "Routing"
+    ) -> RunEstimateResponse:
+        """The run estimate for `job_type`. Never raises: the parsing lives in
+        RunEstimateResponse.from_result."""
+        result = http_helpers.get_run_estimate(
             board_id=board_id,
-            timeout=timeout,
+            job_type=job_type,
             swagger_url=self._base_url,
             api_key=self._api_key,
-            job_type=job_type,
+        )
+        return RunEstimateResponse.from_result(result)
+
+    def submit_board(
+        self, board_id: str, credits: Optional[int], job_type: str
+    ) -> BoardSubmitResponse:
+        """Confirm a run with a budget in whole credits, or none for a free run."""
+        result = http_helpers.submit_board(
+            board_id=board_id,
+            body=ConfirmRunRequest(job_type=job_type, credits=credits).to_json(),
+            swagger_url=self._base_url,
+            api_key=self._api_key,
         )
         return BoardSubmitResponse(
             status=result["status"],

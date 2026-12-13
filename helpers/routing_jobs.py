@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Starting a routing job: check credits, submit, wait for the run.
+"""Starting a routing job: submit the budget, wait for the run.
 
 No wx here, so this can move off the UI thread without touching the sequence.
 """
@@ -21,10 +21,8 @@ from dataclasses import dataclass
 from typing import Callable, Optional
 
 from .client import DeepPCBClient
-from .contracts import DeepPCBBoard
 
 # Everything except STARTED and NOT_RUNNING_YET means nothing was submitted.
-BALANCE_CHECK_FAILED = "balance_check_failed"
 INSUFFICIENT_CREDITS = "insufficient_credits"
 SUBMIT_FAILED = "submit_failed"
 NOT_RUNNING_YET = "not_running_yet"
@@ -38,8 +36,6 @@ class RoutingJobResult:
     outcome: str
     message: str = ""
     status: Optional[int] = None
-    balance: Optional[float] = None
-    cost: Optional[float] = None
 
     @property
     def submitted(self) -> bool:
@@ -50,38 +46,22 @@ class RoutingJobResult:
 
 def start_routing_job(
     client: DeepPCBClient,
-    board: DeepPCBBoard,
     board_id: str,
-    timeout: int,
+    credits: Optional[int],
     job_type: str,
     on_progress: Optional[Callable[[int, str], None]] = None,
 ) -> RoutingJobResult:
-    """Check the balance if the board needs credits, submit, then wait for the
-    run to start. on_progress(percent, message) is for a progress indicator."""
+    """Submit the budget in whole credits (None for a free run), then wait for
+    the run to start. The server checks the balance; no minutes pre-check
+    runs here. on_progress(percent, message) is for a progress indicator."""
     from ..utils import poll_board_status
 
     def progress(percent: int, message: str) -> None:
         if on_progress:
             on_progress(percent, message)
 
-    if board.requires_credits:
-        cost = board.credits_cost_per_minute * timeout
-        balance_response = client.get_credit_balance()
-        if not balance_response.success:
-            return RoutingJobResult(
-                outcome=BALANCE_CHECK_FAILED,
-                message=balance_response.error or "",
-                status=balance_response.status,
-            )
-        if balance_response.balance < cost:
-            return RoutingJobResult(
-                outcome=INSUFFICIENT_CREDITS,
-                balance=balance_response.balance,
-                cost=cost,
-            )
-
     progress(25, f"Submitting your {job_type} job…")
-    submit_response = client.submit_board(board_id, timeout, job_type)
+    submit_response = client.submit_board(board_id, credits, job_type)
     if not submit_response.success:
         return RoutingJobResult(
             outcome=SUBMIT_FAILED,

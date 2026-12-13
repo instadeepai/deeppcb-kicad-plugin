@@ -1,0 +1,283 @@
+# Copyright 2026 InstaDeep Ltd. All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""The budget block's rules: its numbers, the default budget, validation, the
+field across reads, the run estimate reads, and when Start Routing is enabled.
+
+Standard library only, with no wx and no package-relative import, so the
+tests load it by path. It imports neither contracts nor formats: boards and
+estimates arrive duck-typed, and the panel composes the modules.
+"""
+
+import re
+from dataclasses import dataclass
+from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
+from typing import Any, Optional, Tuple
+
+# validate_budget codes, in the order AC-1.4 checks them.
+NOT_A_NUMBER = "NOT_A_NUMBER"
+NOT_WHOLE = "NOT_WHOLE"
+OUT_OF_RANGE = "OUT_OF_RANGE"
+
+# classify_estimate_error results.
+KEY_REFUSED = "KEY_REFUSED"
+BOARD_UNREADABLE = "BOARD_UNREADABLE"
+FAILED = "FAILED"
+
+BOARD_NOT_FOUND = "Board.Errors.BoardNotFound"
+PENDING = "Pending"
+
+# The web app's accepted input: whole digits, or groups of 3 after commas,
+# then an optional fraction. "-5", "+5" and "1e3" are not numbers.
+_BUDGET_PATTERN = re.compile(r"(\d+|\d{1,3}(,\d{3})+)(\.\d+)?", re.ASCII)
+
+
+@dataclass(frozen=True)
+class BudgetNumbers:
+    minimum: Decimal
+    recommended: Decimal
+    cap: Decimal
+    balance: Optional[Decimal]
+    is_free: bool
+
+
+def budget_numbers(board: Any, estimate: Any) -> Optional[BudgetNumbers]:
+    """The block's numbers, or None while any source is missing (FR-1).
+
+    `board` is a board read (contracts.DeepPCBBoard) whose `estimate` and
+    `cap_credits` stay None until the board check ends; `estimate` is the run
+    estimate (contracts.RunEstimate), which supplies the balance and whether
+    the run is free. None means the block shows its loading state.
+    """
+    if board is None or estimate is None:
+        return None
+    if board.estimate is None or board.cap_credits is None:
+        return None
+    return BudgetNumbers(
+        minimum=board.estimate.minimum_credits,
+        recommended=board.estimate.recommended_board_credits,
+        cap=board.cap_credits,
+        balance=estimate.balance_in_credits,
+        is_free=estimate.is_free,
+    )
+
+
+def default_budget(numbers: BudgetNumbers) -> int:
+    """min(recommended, cap) in whole credits (AC-1.2).
+
+    The server sends whole amounts. A fractional recommended amount rounds up
+    and a fractional cap down, so the default stays a whole budget in range.
+    """
+    recommended = numbers.recommended.to_integral_value(rounding=ROUND_CEILING)
+    cap = numbers.cap.to_integral_value(rounding=ROUND_FLOOR)
+    return int(min(recommended, cap))
+
+
+def validate_budget(
+    text: str, minimum: Decimal, cap: Decimal
+) -> Tuple[Optional[int], Optional[str]]:
+    """`(credits, None)` for a valid budget, else `(None, code)` (AC-1.4).
+
+    The first failure wins: NOT_A_NUMBER, NOT_WHOLE, then OUT_OF_RANGE.
+    "1,000" and "45.0" are valid whole numbers.
+    """
+    value = text.strip()
+    if not _BUDGET_PATTERN.fullmatch(value):
+        return None, NOT_A_NUMBER
+    amount = Decimal(value.replace(",", ""))
+    if amount != amount.to_integral_value():
+        return None, NOT_WHOLE
+    if amount < minimum or amount > cap:
+        return None, OUT_OF_RANGE
+    return int(amount), None
+
+
+class BudgetFieldState:
+    """What the Budget field shows across reads (AC-1.10).
+
+    A typed budget survives every read while the board stays Pending, and the
+    panel checks it again against the new numbers. "Lower the budget" counts
+    as typed. The typed text drops when the board leaves Pending, so the
+    default shows when the panel opens and when the board returns to Pending.
+    """
+
+    def __init__(self):
+        self._typed: Optional[str] = None
+        # set_lowered changed the text behind the widget's back.
+        self._write_owed = False
+
+    def on_status(self, board_status: str) -> None:
+        """Every applied board read, whoever started a run."""
+        if board_status != PENDING:
+            self._forget()
+
+    def on_user_text(self, text: str) -> None:
+        """The user edited the field, which already shows `text`."""
+        self._typed = text
+        self._write_owed = False
+
+    def set_lowered(self, credits: int) -> None:
+        """ "Lower the budget" (AC-2.4) set the field; it counts as typed."""
+        self._typed = str(credits)
+        self._write_owed = True
+
+    def on_run_attempt(self) -> None:
+        """The server accepted a start. Reads during the start never reach
+        on_status, so the next Pending must start from the default."""
+        self._forget()
+
+    def text_for(self, default: int) -> Optional[str]:
+        """The text to write into the field, or None to keep what it shows."""
+        if self._typed is None:
+            return str(default)
+        if self._write_owed:
+            self._write_owed = False
+            return self._typed
+        return None
+
+    def _forget(self) -> None:
+        self._typed = None
+        self._write_owed = False
+
+
+def classify_estimate_error(status: Optional[int], error_code: Optional[str]) -> str:
+    """KEY_REFUSED, BOARD_UNREADABLE or FAILED for a failed estimate read.
+
+    Only a 404 that names the board counts as unreadable. Before an
+    environment switches, the route itself answers a bare 404; reading that as
+    "board gone" would loop estimate 404, board read Pending, estimate 404.
+    """
+    if status in (401, 403):
+        return KEY_REFUSED
+    if status == 404 and error_code == BOARD_NOT_FOUND:
+        return BOARD_UNREADABLE
+    return FAILED
+
+
+class EstimateGate:
+    """Which run estimate reads go out, and which results apply (FR-1).
+
+    Runs on the UI thread only. A result applies when its read is the newest,
+    the API key is still the one it read with, and the gate is open. An
+    automatic read while another is in flight goes out once that one lands:
+    the 5 s polling after a Cooper turn would otherwise overtake any read
+    slower than 5 s, and no result would ever apply.
+    """
+
+    def __init__(self):
+        self._latest = 0
+        self._latest_key: Optional[str] = None
+        self._in_flight = 0
+        self._owed = False
+        self._refused_key: Optional[str] = None
+        self._closed = False
+
+    def begin(self, api_key: Optional[str], automatic: bool) -> Optional[int]:
+        """A token for a read about to go out, or None to send no read.
+
+        None once closed; for an automatic read after a 401 or 403 on this
+        key; and for an automatic read while another is in flight, which then
+        comes back as `owed` from finish. Retry and a key change always read.
+        """
+        if self._closed:
+            return None
+        if automatic:
+            if api_key == self._refused_key:
+                return None
+            if self._in_flight:
+                self._owed = True
+                return None
+        self._latest += 1
+        self._latest_key = api_key
+        self._in_flight += 1
+        return self._latest
+
+    def finish(self, token: int, current_key: Optional[str]) -> Tuple[bool, bool]:
+        """`(apply, owed)` for a read that landed; call it for every result.
+
+        Both are decided before the owed read takes a token, so the coalesced
+        result still applies.
+        """
+        self._in_flight -= 1
+        if self._closed:
+            return False, False
+        apply = token == self._latest and current_key == self._latest_key
+        owed = self._owed and not self._in_flight
+        if owed:
+            self._owed = False
+        return apply, owed
+
+    def refuse(self, api_key: Optional[str]) -> None:
+        """A 401 or 403: no automatic read on this key until it changes."""
+        self._refused_key = api_key
+
+    def close(self) -> None:
+        """The panel closed: no read goes out and no result applies (R-9)."""
+        self._closed = True
+
+
+class EstimateView:
+    """The run estimate the block shows for the current API key.
+
+    A re-read keeps the held estimate on screen with Start off. LOADING shows
+    only while nothing is held. A failed re-read keeps the field and rows and
+    adds the failure line under them.
+    """
+
+    def __init__(self):
+        self.estimate: Any = None
+        self.fetching = False
+        # KEY_REFUSED or FAILED while the latest applied read failed.
+        self.failure: Optional[str] = None
+
+    @property
+    def failed(self) -> bool:
+        return self.failure is not None
+
+    def on_begin(self) -> None:
+        self.fetching = True
+
+    def on_result(self, estimate: Any) -> None:
+        self.estimate = estimate
+        self.fetching = False
+        self.failure = None
+
+    def on_failure(self, failure: str = FAILED) -> None:
+        self.fetching = False
+        self.failure = failure
+
+    def on_key_change(self) -> None:
+        """The held estimate belongs to the old key's account."""
+        self.estimate = None
+        self.fetching = False
+        self.failure = None
+
+
+def start_enabled(
+    numbers: Optional[BudgetNumbers],
+    view: EstimateView,
+    validation_ok: bool,
+    start_in_progress: bool,
+) -> bool:
+    """Whether Start Routing is enabled (AC-1.11).
+
+    Only while the estimate is loaded: off during each re-read, so Start never
+    acts on numbers older than the latest read, and off after a failed one.
+    Then the run is free, or the budget passes AC-1.4.
+    """
+    if start_in_progress or numbers is None:
+        return False
+    if view.estimate is None or view.fetching or view.failed:
+        return False
+    return numbers.is_free or validation_ok

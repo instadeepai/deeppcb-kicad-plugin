@@ -138,13 +138,12 @@ class ClientCheckBoardStatusTest(unittest.TestCase):
 
     def test_parses_credits_as_decimal(self):
         # FR-6: the board body goes through parse_json.
-        body = (
-            '{"boardStatus": "Pending", "boardPId": "p1", "creditsCostPerMinute": 0.29}'
-        )
+        body = '{"boardStatus": "Pending", "boardPId": "p1", "capCredits": 0.29}'
         response = self.read(FakeSession(200, body))
         self.assertTrue(response.success)
         self.assertEqual(response.board.board_status, "Pending")
-        self.assertEqual(response.board.raw["creditsCostPerMinute"], Decimal("0.29"))
+        self.assertEqual(response.board.cap_credits, Decimal("0.29"))
+        self.assertEqual(response.board.raw["capCredits"], Decimal("0.29"))
 
     def test_malformed_body_is_a_failed_read(self):
         # NFH-3: a bad 200 body fails the read instead of raising into the tick.
@@ -152,8 +151,8 @@ class ClientCheckBoardStatusTest(unittest.TestCase):
             "not json",
             "[1, 2]",
             "null",
-            '{"creditsCostPerMinute": null}',
-            '{"creditsCostPerMinute": 1e999999999999999999999}',
+            '{"workflows": [null]}',
+            '{"capCredits": 1e999999999999999999999}',
         )
         for body in bodies:
             with self.subTest(body=body):
@@ -188,6 +187,70 @@ class ClientCheckBoardStatusTest(unittest.TestCase):
         self.assertEqual(len(no_retry.calls), 1)
         self.assertEqual(no_retry.calls[0]["timeout"], 10)
         self.assertEqual(shared.calls, [])
+
+
+class SubmitBoardTest(unittest.TestCase):
+    def test_uses_no_retry_session(self):
+        # F-6, FR-2: confirm goes out once, on the session that never replays,
+        # with the credits body and nothing else.
+        no_retry = FakeSession(200, "{}")
+        shared = FakeSession(200, "{}")
+        with mock.patch.object(
+            http, "get_no_retry_session", return_value=no_retry
+        ), mock.patch.object(http, "get_session", return_value=shared):
+            result = http.submit_board(
+                "b1", {"jobType": "Routing", "credits": 45}, URL, "key"
+            )
+        self.assertTrue(result["success"])
+        self.assertEqual(shared.calls, [])
+        self.assertEqual(len(no_retry.calls), 1)
+        call = no_retry.calls[0]
+        self.assertEqual(call["method"], "PATCH")
+        self.assertEqual(call["url"], f"{URL}/boards/b1/confirm")
+        self.assertEqual(call["json"], {"jobType": "Routing", "credits": 45})
+
+    def test_client_sends_whole_credits_without_minutes(self):
+        # FR-2, FR-7: the client builds the confirm body from whole credits
+        # and stops reading the recommended batch timeout.
+        no_retry = FakeSession(200, "{}")
+        client = client_module.DeepPCBClient(URL, "key")
+        with mock.patch.object(
+            http, "get_no_retry_session", return_value=no_retry
+        ), mock.patch.object(http, "get_recommended_max_batch_timeout") as batch:
+            response = client.submit_board("b1", Decimal("45"), "Routing")
+        batch.assert_not_called()
+        self.assertTrue(response.success)
+        body = no_retry.calls[0]["json"]
+        self.assertEqual(body, {"jobType": "Routing", "credits": 45})
+        self.assertIsInstance(body["credits"], int)
+
+
+class GetRunEstimateTest(unittest.TestCase):
+    def test_reads_routing_estimate_on_shared_session(self):
+        # FR-1: a GET for the Routing job, which the shared session may replay.
+        body = '{"isFree": false, "balanceInCredits": 44.996, "capCredits": 5000.0}'
+        shared = FakeSession(200, body)
+        client = client_module.DeepPCBClient(URL, "key")
+        with mock.patch.object(http, "get_session", return_value=shared):
+            response = client.get_run_estimate("b1")
+        call = shared.calls[0]
+        self.assertEqual(call["method"], "GET")
+        self.assertEqual(call["url"], f"{URL}/boards/b1/run-estimate")
+        self.assertEqual(call["params"], {"jobType": "Routing"})
+        self.assertTrue(response.success)
+        self.assertEqual(response.estimate.balance_in_credits, Decimal("44.996"))
+
+    def test_refusal_keeps_status_and_code(self):
+        # AC-1.8: the panel tells a refused key from a missing board.
+        body = '{"errorCode": "Board.Errors.BoardNotFound", "errorMessage": "Gone."}'
+        client = client_module.DeepPCBClient(URL, "key")
+        with mock.patch.object(
+            http, "get_session", return_value=FakeSession(404, body)
+        ):
+            response = client.get_run_estimate("b1")
+        self.assertFalse(response.success)
+        self.assertEqual(response.status, 404)
+        self.assertEqual(response.error_code, "Board.Errors.BoardNotFound")
 
 
 if __name__ == "__main__":

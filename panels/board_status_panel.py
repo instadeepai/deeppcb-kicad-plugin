@@ -27,14 +27,14 @@ import wx.adv
 import os
 from typing import Optional
 
-from ..config import BOARDS_URL, APP_VERSION, DEFAULT_TIMEOUT
+from ..config import BOARDS_URL, APP_VERSION
 from ..custom_widgets import RoundedPanel
 from ..utils import (
     load_and_render_board,
     calculate_remaining_time,
 )
 from ..helpers import DeepPCBClient, DeepPCBBoard
-from ..helpers import routing_jobs
+from ..helpers import formats, routing_jobs, run_budget
 from ..helpers.board_read_gate import BoardReadGate, PanelRead
 from ..helpers.contracts import (
     ACTIVE_STATES,
@@ -42,12 +42,16 @@ from ..helpers.contracts import (
     TERMINAL_STATES,
     BoardStatusResponse,
     Revision,
+    RunEstimateResponse,
 )
 from ..helpers.solution_sync import SolutionSync
 from ..dialogs.api_key_dialog import ApiKeyDialog, load_api_key_from_config
 from ..dialogs.not_enough_credits_dialog import NotEnoughCreditsDialog
 from ..dialogs.rating_dialog import BoardRatingDialog
 from .dockable_panel import KiCadDockablePanel, get_icon_path, is_dark_theme
+
+# Budget block text wraps here, so every state fits a 380 px wide pane.
+BUDGET_TEXT_WRAP = 340
 
 
 class BoardStatusPanel(KiCadDockablePanel):
@@ -106,8 +110,12 @@ class BoardStatusPanel(KiCadDockablePanel):
             ui_sink=wx.CallAfter,
             is_cancelled=lambda: self._is_closing,
         )
-        self.timeout = DEFAULT_TIMEOUT
         self.job_type = "Routing"
+        # The budget block: the field across reads (AC-1.10), which run
+        # estimate reads go out and apply (FR-1), and the estimate on screen.
+        self._budget_field = run_budget.BudgetFieldState()
+        self._estimates = run_budget.EstimateGate()
+        self._estimate_view = run_budget.EstimateView()
 
         super().__init__(parent)
 
@@ -117,11 +125,12 @@ class BoardStatusPanel(KiCadDockablePanel):
         # once an answer applies, so no tick runs before the baseline is set.
         self._request_board_read()
 
-    def _request_board_read(self, report_errors=False) -> None:
+    def _request_board_read(self, report_errors=False, estimate=True) -> None:
         """Read the board on a worker and apply the answer on the UI thread.
 
         On the UI thread a dead network would freeze KiCad for the whole
-        request timeout.
+        request timeout. With estimate=False a Pending answer reads no run
+        estimate.
         """
         client = self.client
         board_id = self.board_id
@@ -137,16 +146,16 @@ class BoardStatusPanel(KiCadDockablePanel):
                 response = BoardStatusResponse(status=0, success=False, error=str(e))
             finally:
                 # Always posted, so the in-flight count never outlives a crash.
-                wx.CallAfter(self._on_board_read, read, response)
+                wx.CallAfter(self._on_board_read, read, response, estimate)
 
         threading.Thread(target=_worker, daemon=True).start()
 
-    def _on_board_read(self, read: PanelRead, response) -> None:
+    def _on_board_read(self, read: PanelRead, response, estimate=True) -> None:
         # First, so the in-flight count drops for a closed panel too.
         apply, report = self._reads.finish(read, self.client.api_key)
         if self._is_closing or not apply:
             return
-        self.load_board_status(response, report)
+        self.load_board_status(response, report, estimate)
         # Idempotent. Started from an applied answer rather than in __init__,
         # so no tick weighs revisions before a panel read could set the
         # baseline. A failed answer applies too, so a panel opened offline
@@ -254,58 +263,113 @@ class BoardStatusPanel(KiCadDockablePanel):
         main_sizer.Add(status_panel, 0, wx.ALL | wx.EXPAND, 10)
 
     def _build_routing_setup(self, main_sizer) -> None:
-        """Allocated time and Start Routing. Only shown before a run starts."""
+        """The budget block and Start Routing. Only shown before a run starts."""
         self.routing_setup_panel = wx.Panel(self)
+        parent = self.routing_setup_panel
         setup_sizer = wx.BoxSizer(wx.VERTICAL)
 
-        timeout_sizer = wx.BoxSizer(wx.HORIZONTAL)
-        timeout_label = wx.StaticText(self.routing_setup_panel, label="Allocated Time:")
-        self.timeout_slider = wx.Slider(
-            self.routing_setup_panel,
-            wx.ID_ANY,
-            DEFAULT_TIMEOUT,
-            5,
-            120,
-            wx.DefaultPosition,
-            (140, 50),
-            wx.SL_HORIZONTAL,
+        grid = wx.FlexGridSizer(cols=2, vgap=0, hgap=0)
+        self.recommended_label = wx.StaticText(
+            parent, label="Recommended for this board"
         )
-        self.timeout_value_label = wx.StaticText(
-            self.routing_setup_panel, label=f"{DEFAULT_TIMEOUT} min"
-        )
-        self.timeout_slider.Bind(wx.EVT_SLIDER, self.on_timeout_change)
-        timeout_sizer.Add(timeout_label, 0, wx.LEFT | wx.ALIGN_CENTER_VERTICAL, 5)
-        timeout_sizer.Add(self.timeout_slider, 1, wx.LEFT | wx.RIGHT | wx.TOP, 5)
-        timeout_sizer.Add(
-            self.timeout_value_label, 0, wx.RIGHT | wx.ALIGN_CENTER_VERTICAL, 5
-        )
-        setup_sizer.Add(timeout_sizer, 0, wx.ALL | wx.EXPAND, 5)
+        self.recommended_value = self._value_text(parent)
+        self.balance_label = wx.StaticText(parent, label="Balance")
+        self.balance_value = self._value_text(parent)
+        self.budget_label = wx.StaticText(parent, label="Budget (credits)")
+        # A TextCtrl: a SpinCtrl clamps and an IntCtrl filters keys, so 2 of
+        # AC-1.4's 3 messages could never show.
+        self.budget_input = wx.TextCtrl(parent, size=(120, -1))
+        self.budget_input.Bind(wx.EVT_TEXT, self.on_budget_text)
+        for window in (
+            self.recommended_label,
+            self.recommended_value,
+            self.balance_label,
+            self.balance_value,
+            self.budget_label,
+            self.budget_input,
+        ):
+            # No bottom border: the rows sit 5 px apart, so every state fits
+            # a 420 px tall pane.
+            grid.Add(
+                window, 0, wx.LEFT | wx.RIGHT | wx.TOP | wx.ALIGN_CENTER_VERTICAL, 5
+            )
+        setup_sizer.Add(grid, 0, wx.LEFT | wx.RIGHT, 5)
 
-        unlock_fee_label = wx.StaticText(
-            self.routing_setup_panel,
-            label="Includes a 5 mins unlock fee. Non-refundable if you stop early.",
+        # Under the field, in line with the grid's text.
+        field_notes = wx.BoxSizer(wx.VERTICAL)
+        self.budget_error_label = wx.StaticText(parent, label="")
+        field_notes.Add(self.budget_error_label, 0, wx.LEFT | wx.RIGHT | wx.TOP, 5)
+        self.budget_hint_label = self._secondary_text(parent, formats.BUDGET_HINT_TEXT)
+        field_notes.Add(self.budget_hint_label, 0, wx.LEFT | wx.RIGHT | wx.TOP, 5)
+        setup_sizer.Add(field_notes, 0, wx.LEFT | wx.RIGHT, 5)
+
+        failure_row = wx.BoxSizer(wx.HORIZONTAL)
+        self.estimate_failure_label = wx.StaticText(parent, label="")
+        self.retry_estimate_btn = wx.Button(parent, label="Retry")
+        self.retry_estimate_btn.Bind(wx.EVT_BUTTON, self.on_retry_estimate)
+        failure_row.Add(
+            self.estimate_failure_label, 0, wx.ALL | wx.ALIGN_CENTER_VERTICAL, 5
         )
-        if is_dark_theme():
-            unlock_fee_label.SetForegroundColour(wx.Colour(180, 180, 180))
-        else:
-            unlock_fee_label.SetForegroundColour(wx.Colour(120, 120, 120))
-        font = unlock_fee_label.GetFont()
-        font.SetPointSize(font.GetPointSize() - 1)
-        unlock_fee_label.SetFont(font)
-        setup_sizer.Add(unlock_fee_label, 0, wx.LEFT | wx.RIGHT, 10)
+        failure_row.Add(
+            self.retry_estimate_btn, 0, wx.ALL | wx.ALIGN_CENTER_VERTICAL, 5
+        )
+        setup_sizer.Add(failure_row, 0, wx.LEFT | wx.RIGHT, 5)
+
+        run_pays_label = self._secondary_text(parent, formats.RUN_PAYS_TEXT)
+        setup_sizer.Add(run_pays_label, 0, wx.LEFT | wx.RIGHT | wx.TOP, 10)
 
         start_row = wx.BoxSizer(wx.HORIZONTAL)
         start_row.AddStretchSpacer(1)
-        self.start_routing_btn = wx.Button(
-            self.routing_setup_panel, label="Start Routing"
-        )
+        self.start_routing_btn = wx.Button(parent, label="Start Routing")
         self.start_routing_btn.Bind(wx.EVT_BUTTON, self.on_start_routing)
+        self.start_routing_btn.Enable(False)
         start_row.Add(self.start_routing_btn, 0, wx.ALL, 5)
         setup_sizer.Add(start_row, 0, wx.ALL | wx.EXPAND, 5)
+
+        # The loading state until the first estimate lands.
+        for window in self._budget_widgets():
+            window.Hide()
 
         self.routing_setup_panel.SetSizer(setup_sizer)
         self.routing_setup_panel.Hide()
         main_sizer.Add(self.routing_setup_panel, 0, wx.ALL | wx.EXPAND, 5)
+
+    def _budget_widgets(self):
+        """The budget block's rows that come and go with its state."""
+        return (
+            self.recommended_label,
+            self.recommended_value,
+            self.balance_label,
+            self.balance_value,
+            self.budget_label,
+            self.budget_input,
+            self.budget_error_label,
+            self.budget_hint_label,
+            self.estimate_failure_label,
+            self.retry_estimate_btn,
+        )
+
+    @staticmethod
+    def _value_text(parent) -> wx.StaticText:
+        value = wx.StaticText(parent, label="")
+        font = value.GetFont()
+        font.SetWeight(wx.FONTWEIGHT_BOLD)
+        value.SetFont(font)
+        return value
+
+    @staticmethod
+    def _secondary_text(parent, text: str) -> wx.StaticText:
+        """Smaller grey text, as v1.3.0's unlock-fee line."""
+        label = wx.StaticText(parent, label=text)
+        if is_dark_theme():
+            label.SetForegroundColour(wx.Colour(180, 180, 180))
+        else:
+            label.SetForegroundColour(wx.Colour(120, 120, 120))
+        font = label.GetFont()
+        font.SetPointSize(font.GetPointSize() - 1)
+        label.SetFont(font)
+        label.Wrap(BUDGET_TEXT_WRAP)
+        return label
 
     def _build_notices(self, main_sizer) -> None:
         """The do-not-edit warning, the current solution, and the pending-solution offer."""
@@ -441,14 +505,15 @@ class BoardStatusPanel(KiCadDockablePanel):
 
         main_sizer.Add(button_sizer, 0, wx.ALL | wx.EXPAND, 5)
 
-    def load_board_status(self, response, report_errors=False):
+    def load_board_status(self, response, report_errors=False, estimate=True):
         """Display one board read: a panel read's answer, or the tick's.
 
         Never reads the board itself; reads run on workers
         (_request_board_read, SolutionSync.tick).
 
         report_errors is set only for user-initiated refreshes: a modal from a
-        background tick would reappear every few seconds.
+        background tick would reappear every few seconds. A Pending answer
+        also reads the run estimate unless estimate is False (FR-1).
         """
         if self._is_closing:
             return
@@ -517,7 +582,13 @@ class BoardStatusPanel(KiCadDockablePanel):
                         f"{BOARDS_URL}/{self.deeppcb_board.board_pid}"
                     )
 
+                self._budget_field.on_status(board_status)
+                if board_status == run_budget.PENDING and estimate:
+                    # Refresh reads at once, even after a refused key; every
+                    # other refresh is automatic.
+                    self._request_estimate(automatic=not report_errors)
                 self.update_stop_resume_button()
+                self._refresh_budget_block()
 
                 # Only on the transition, not every time a finished board
                 # is opened.
@@ -596,24 +667,29 @@ class BoardStatusPanel(KiCadDockablePanel):
                 self.loading_animation.Stop()
                 self.loading_animation.Hide()
 
-        # Resizing the pane on every tick would fight the user's own resizing.
+        self._update_layout()
+
+    def _update_layout(self) -> None:
+        """Resize the AUI pane when rows appear or go, or a wrapped line changes.
+
+        Resizing the pane on every tick would fight the user's own resizing.
+        """
         layout_key = (
             self.routing_setup_panel.IsShown(),
             self.stop_resume_btn.IsShown(),
             self.info_label.IsShown(),
             self.pending_solution_label.IsShown(),
+            tuple(window.IsShown() for window in self._budget_widgets()),
+            self.budget_error_label.GetLabel(),
+            self.estimate_failure_label.GetLabel(),
         )
         if layout_key != self._last_layout_key:
             self._last_layout_key = layout_key
             self.update_panel_size()
 
     def _set_routing_setup_visible(self, visible: bool) -> None:
-        if visible:
-            self.routing_setup_panel.Show()
-            self.start_routing_btn.Enable(True)
-            self.timeout_slider.Enable(True)
-        else:
-            self.routing_setup_panel.Hide()
+        # Start Routing follows run_budget.start_enabled, never visibility.
+        self.routing_setup_panel.Show(visible)
 
     def on_stop_resume(self, event):
         """Handle stop/resume button click."""
@@ -662,10 +738,152 @@ class BoardStatusPanel(KiCadDockablePanel):
             None if selected == self.latest_solution else selected
         )
 
-    def on_timeout_change(self, event):
-        value = self.timeout_slider.GetValue()
-        self.timeout_value_label.SetLabel(f"{value} min")
-        self.timeout = value
+    def on_budget_text(self, event):
+        """The user edited the budget: keep it across reads and check it now."""
+        self._budget_field.on_user_text(self.budget_input.GetValue())
+        self._refresh_budget_block()
+
+    def on_retry_estimate(self, event):
+        self._request_estimate(automatic=False)
+
+    def _board_is_pending(self) -> bool:
+        return bool(
+            self.deeppcb_board and self.deeppcb_board.board_status == run_budget.PENDING
+        )
+
+    def _request_estimate(self, automatic: bool) -> None:
+        """Read the run estimate on a worker and apply it on the UI thread.
+
+        automatic: an open, background or post-start read. Retry, Refresh and
+        a key change read even after a refused key, and never wait behind a
+        read in flight. The gate decides whether a read goes out at all.
+        """
+        client = self.client
+        api_key = client.api_key
+        token = self._estimates.begin(api_key, automatic)
+        if token is None:
+            return
+        board_id = self.board_id
+        job_type = self.job_type
+        self._estimate_view.on_begin()
+        self._refresh_budget_block()
+
+        def _worker():
+            response = RunEstimateResponse(status=0, success=False)
+            try:
+                response = client.get_run_estimate(board_id, job_type)
+            except Exception as e:
+                print("[DeepPCB] run estimate read failed:")
+                print(traceback.format_exc())
+                response = RunEstimateResponse(status=0, success=False, error=str(e))
+            finally:
+                # Always posted, so no gate token outlives a crash.
+                wx.CallAfter(self._on_estimate_loaded, token, api_key, response)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_estimate_loaded(self, token: int, api_key, response) -> None:
+        # First, and before the owed read takes a token, so the coalesced
+        # result still applies and a closed panel's count drops too.
+        apply, owed = self._estimates.finish(token, self.client.api_key)
+        if self._is_closing:
+            return
+        if apply:
+            self._apply_estimate(api_key, response)
+        if owed and self._board_is_pending():
+            self._request_estimate(automatic=True)
+
+    def _apply_estimate(self, api_key, response) -> None:
+        view = self._estimate_view
+        if response.success:
+            view.on_result(response.estimate)
+        else:
+            failure = run_budget.classify_estimate_error(
+                response.status, response.error_code
+            )
+            if failure == run_budget.KEY_REFUSED:
+                self._estimates.refuse(api_key)
+            elif failure == run_budget.BOARD_UNREADABLE:
+                # Story 8 adds the EC-3 view. The board read's Pending answer
+                # reads no estimate, so a board that reads fine cannot loop.
+                self._request_board_read(estimate=False)
+                failure = run_budget.FAILED
+            view.on_failure(failure)
+        self._refresh_budget_block()
+
+    def _refresh_budget_block(self) -> None:
+        """Fill the budget block from the latest board read and run estimate.
+
+        Runs after every read, estimate result and edit. Start Routing follows
+        run_budget.start_enabled (AC-1.11); nothing else turns it on.
+        """
+        view = self._estimate_view
+        numbers = run_budget.budget_numbers(self.deeppcb_board, view.estimate)
+        held = numbers is not None
+        valid = False
+        error_text = ""
+        if held:
+            text = self._budget_field.text_for(run_budget.default_budget(numbers))
+            if text is not None and text != self.budget_input.GetValue():
+                # Never SetValue: it fires EVT_TEXT, and this text would
+                # count as typed.
+                self.budget_input.ChangeValue(text)
+            _, code = run_budget.validate_budget(
+                self.budget_input.GetValue(), numbers.minimum, numbers.cap
+            )
+            valid = code is None
+            if code is not None and not numbers.is_free:
+                error_text = formats.budget_error_text(
+                    code, numbers.minimum, numbers.cap
+                )
+            self._set_text(
+                self.recommended_value, formats.format_credits(numbers.recommended)
+            )
+            if numbers.balance is not None:
+                self._set_text(
+                    self.balance_value, formats.format_balance(numbers.balance)
+                )
+
+        for window in (
+            self.recommended_label,
+            self.recommended_value,
+            self.budget_label,
+            self.budget_input,
+            self.budget_hint_label,
+        ):
+            window.Show(held)
+        has_balance = held and numbers.balance is not None
+        self.balance_label.Show(has_balance)
+        self.balance_value.Show(has_balance)
+        self._set_text(self.budget_error_label, error_text, wrap=True)
+        self.budget_error_label.Show(bool(error_text))
+
+        failure_text = {
+            run_budget.KEY_REFUSED: formats.KEY_REFUSED_TEXT,
+            run_budget.FAILED: formats.ESTIMATE_FAILED_TEXT,
+        }.get(view.failure, "")
+        self._set_text(self.estimate_failure_label, failure_text, wrap=True)
+        self.estimate_failure_label.Show(bool(failure_text))
+        # No Retry for a refused key: the fix is under Settings.
+        self.retry_estimate_btn.Show(view.failure == run_budget.FAILED)
+        self.retry_estimate_btn.Enable(not view.fetching)
+
+        self.start_routing_btn.Enable(
+            run_budget.start_enabled(numbers, view, valid, False)
+        )
+        self.Layout()
+        self._update_layout()
+
+    @staticmethod
+    def _set_text(label, text: str, wrap: bool = False) -> None:
+        """Relabel only on a change: the tick refreshes the block every few
+        seconds."""
+        if getattr(label, "_deeppcb_text", None) == text:
+            return
+        label._deeppcb_text = text
+        label.SetLabel(text)
+        if wrap:
+            label.Wrap(BUDGET_TEXT_WRAP)
 
     def on_start_routing(self, event):
         if not self.deeppcb_board:
@@ -676,9 +894,21 @@ class BoardStatusPanel(KiCadDockablePanel):
             )
             return
 
+        view = self._estimate_view
+        numbers = run_budget.budget_numbers(self.deeppcb_board, view.estimate)
+        credits = None
+        if numbers is not None and not numbers.is_free:
+            credits, _ = run_budget.validate_budget(
+                self.budget_input.GetValue(), numbers.minimum, numbers.cap
+            )
+        if not run_budget.start_enabled(numbers, view, credits is not None, False):
+            # Start is off in this state; a click that got through sends nothing.
+            self._refresh_budget_block()
+            return
+
         progress = wx.ProgressDialog(
             "Starting Routing",
-            "Checking eligibility…",
+            f"Submitting your {self.job_type} job…",
             maximum=100,
             parent=self._frame,
             style=wx.PD_APP_MODAL | wx.PD_AUTO_HIDE | wx.PD_SMOOTH,
@@ -687,9 +917,8 @@ class BoardStatusPanel(KiCadDockablePanel):
         try:
             result = routing_jobs.start_routing_job(
                 self.client,
-                self.deeppcb_board,
                 self.board_id,
-                self.timeout,
+                credits,
                 self.job_type,
                 on_progress=progress.Update,
             )
@@ -698,7 +927,7 @@ class BoardStatusPanel(KiCadDockablePanel):
             wx.MessageBox(
                 f"Error starting routing: {e}", "Error", wx.OK | wx.ICON_ERROR
             )
-            self.start_routing_btn.Enable(True)
+            self._refresh_budget_block()
             return
 
         self._destroy_quietly(progress)
@@ -706,9 +935,12 @@ class BoardStatusPanel(KiCadDockablePanel):
             self._sync.bump_window()
         self._report_routing_result(result)
         if result.submitted:
+            # Off until the read shows the run: a result applied while the
+            # dialogs ran may have refreshed the block.
+            self.start_routing_btn.Enable(False)
             self._request_board_read()
         else:
-            self.start_routing_btn.Enable(True)
+            self._refresh_budget_block()
 
     def _report_routing_result(self, result) -> None:
         if result.outcome == routing_jobs.STARTED:
@@ -727,7 +959,6 @@ class BoardStatusPanel(KiCadDockablePanel):
             )
             return
         titles = {
-            routing_jobs.BALANCE_CHECK_FAILED: "Failed to get user balance",
             routing_jobs.SUBMIT_FAILED: "Failed to submit job",
         }
         wx.MessageBox(
@@ -755,9 +986,15 @@ class BoardStatusPanel(KiCadDockablePanel):
         if result == wx.ID_OK:
             self.api_key = load_api_key_from_config()
             self.client = DeepPCBClient(self.swagger_url, self.api_key)
+            # The held estimate belongs to the old key's account (EC-8).
+            self._estimate_view.on_key_change()
             # Reads with the new client; answers still in flight for the old
-            # key are dropped when they land.
+            # key are dropped when they land. A board not known to be Pending
+            # reads its estimate once the board read shows Pending.
             self._request_board_read()
+            if self._board_is_pending():
+                self._request_estimate(automatic=False)
+            self._refresh_budget_block()
             # Cooper holds its own client.
             if self._on_api_key_changed:
                 try:
@@ -922,6 +1159,8 @@ class BoardStatusPanel(KiCadDockablePanel):
     def on_panel_close(self):
         """Cleanup when panel is closed - stops all processing."""
         self._is_closing = True
+        # A late estimate result is dropped (R-9).
+        self._estimates.close()
         self._sync.stop()
 
         if self._on_panel_closed_callback:

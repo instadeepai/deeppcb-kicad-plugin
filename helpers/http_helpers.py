@@ -165,7 +165,8 @@ def get_no_retry_session() -> requests.Session:
     """Session that never replays a request.
 
     An agent run that 502s at the gateway may already have executed
-    server-side tools, so a retry duplicates their effects.
+    server-side tools, so a retry duplicates their effects. A run confirm
+    (submit_board) reserves credits the same way: it goes out once (F-6).
     """
     global _no_retry_session
     if _no_retry_session is None:
@@ -339,24 +340,37 @@ def get_recommended_max_batch_timeout(
     return value if value > 0 else DEFAULT_MAX_BATCH_TIMEOUT
 
 
-def submit_board(
-    board_id: str, timeout: int, swagger_url: str, api_key: str, job_type: str
+def get_run_estimate(
+    board_id: str, job_type: str, swagger_url: str, api_key: str
 ) -> Dict[str, Any]:
+    """The balance and whether the run is free. A GET, so the shared session
+    may replay it."""
+    url = f"{swagger_url}/boards/{board_id}/run-estimate"
+
+    return make_request(
+        method="GET",
+        url=url,
+        headers=build_headers(api_key),
+        params={"jobType": job_type},
+    )
+
+
+def submit_board(
+    board_id: str, body: Dict[str, Any], swagger_url: str, api_key: str
+) -> Dict[str, Any]:
+    """Confirm a run with a ConfirmRunRequest body, sent once.
+
+    The shared session replays PATCH on 500/502/503/504, and a replayed
+    confirm whose first answer got lost reads as a failure.
+    """
     url = f"{swagger_url}/boards/{board_id}/confirm"
-    data = {
-        "timeout": timeout,
-        "maxBatchTimeout": get_recommended_max_batch_timeout(
-            board_id, swagger_url, api_key
-        ),
-        "timeToLive": 300,
-        "jobType": job_type,
-    }
 
     return make_request(
         method="PATCH",
         url=url,
         headers=build_headers(api_key, "application/json-patch+json"),
-        json_data=data,
+        json_data=body,
+        session=get_no_retry_session(),
     )
 
 

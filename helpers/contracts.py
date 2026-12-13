@@ -149,11 +149,34 @@ class Workflow:
 
 
 @dataclass
+class BoardEstimate:
+    """The board read's Routing estimate: the run's minimum and recommended credits."""
+
+    minimum_credits: Decimal
+    recommended_board_credits: Decimal
+
+    @staticmethod
+    def from_dict(data: Any) -> Optional["BoardEstimate"]:
+        """None for a null estimate (the board check has not ended) or a partial one."""
+        if not isinstance(data, dict):
+            return None
+        minimum = to_credits(data.get("minimumCredits"))
+        recommended = to_credits(data.get("recommendedBoardCredits"))
+        if minimum is None or recommended is None:
+            return None
+        return BoardEstimate(
+            minimum_credits=minimum, recommended_board_credits=recommended
+        )
+
+
+@dataclass
 class DeepPCBBoard:
     board_status: str
     board_pid: str
     requires_credits: bool
-    credits_cost_per_minute: float
+    # Both None until the board check ends (FR-1).
+    estimate: Optional[BoardEstimate]
+    cap_credits: Optional[Decimal]
     workflow: Optional[Workflow]
     workflows: List[Workflow]
     raw: dict
@@ -165,7 +188,8 @@ class DeepPCBBoard:
             board_status=data.get("boardStatus", "Unknown"),
             board_pid=data.get("boardPId", ""),
             requires_credits=data.get("requiresCredits", False),
-            credits_cost_per_minute=float(data.get("creditsCostPerMinute", 0)),
+            estimate=BoardEstimate.from_dict(data.get("estimate")),
+            cap_credits=to_credits(data.get("capCredits")),
             workflow=Workflow.from_dict(workflow_data) if workflow_data else None,
             workflows=[Workflow.from_dict(w) for w in data.get("workflows", [])],
             raw=data,
@@ -204,6 +228,80 @@ class BoardStatusResponse:
     raw_response: str = ""
     # The body's errorCode on a non-2xx answer, e.g. "Board.Errors.BoardNotFound".
     error_code: Optional[str] = None
+
+
+@dataclass
+class RunEstimate:
+    """The run estimate's balance, and whether the run is free (an admin run)."""
+
+    is_free: bool
+    balance_in_credits: Optional[Decimal]
+
+    @staticmethod
+    def from_dict(data: Any) -> Optional["RunEstimate"]:
+        """None when `isFree` is missing, or a paid estimate has no balance.
+
+        FR-1 counts either as an estimate failure.
+        """
+        if not isinstance(data, dict) or not isinstance(data.get("isFree"), bool):
+            return None
+        balance = to_credits(data.get("balanceInCredits"))
+        if not data["isFree"] and balance is None:
+            return None
+        return RunEstimate(is_free=data["isFree"], balance_in_credits=balance)
+
+
+@dataclass
+class RunEstimateResponse:
+    status: int
+    success: bool
+    estimate: Optional[RunEstimate] = None
+    error: Optional[str] = None
+    # The body's errorCode on a non-2xx answer, e.g. "Board.Errors.BoardNotFound".
+    error_code: Optional[str] = None
+
+    @staticmethod
+    def from_result(result: dict) -> "RunEstimateResponse":
+        """Build the response from a `make_request` result. Never raises: a
+        200 body that is not a usable estimate is a failure."""
+        status = result.get("status", 0)
+        if not result.get("success"):
+            return RunEstimateResponse(
+                status=status,
+                success=False,
+                error=result.get("response") or "",
+                error_code=result.get("error_code"),
+            )
+        try:
+            estimate = RunEstimate.from_dict(parse_json(result.get("response") or ""))
+        except (ValueError, TypeError, ArithmeticError):
+            # ValueError covers JSONDecodeError; ArithmeticError a number
+            # Decimal cannot hold.
+            estimate = None
+        if estimate is None:
+            return RunEstimateResponse(
+                status=status, success=False, error="Malformed run estimate"
+            )
+        return RunEstimateResponse(status=status, success=True, estimate=estimate)
+
+
+@dataclass
+class ConfirmRunRequest:
+    """The confirm body: the job type and the budget in whole credits.
+
+    No time in minutes and no batch timeout (FR-2, FR-7). `credits` is None
+    for a free run, which sends no budget.
+    """
+
+    job_type: str
+    credits: Optional[int]
+
+    def to_json(self) -> dict:
+        body = {"jobType": self.job_type}
+        if self.credits is not None:
+            # requests cannot serialise a Decimal.
+            body["credits"] = int(self.credits)
+        return body
 
 
 @dataclass
