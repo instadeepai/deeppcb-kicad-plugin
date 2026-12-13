@@ -138,7 +138,11 @@ class BudgetFieldState:
         self._forget()
 
     def text_for(self, default: int) -> Optional[str]:
-        """The text to write into the field, or None to keep what it shows."""
+        """The text to write into the field, or None to keep what it shows.
+
+        Not a pure read: an owed "Lower the budget" write comes back once,
+        so the caller must write it into the field.
+        """
         if self._typed is None:
             return str(default)
         if self._write_owed:
@@ -337,6 +341,10 @@ def check_budget(
     after the write is the one validated, so a kept typed budget is checked
     against the new numbers. The panel enables Start from `start` and its
     click sends `credits`, so the button and the click follow one rule.
+
+    Not a pure check: it takes the field's owed write (`text_for` returns
+    it once), so the caller writes `write` into the field every time. The
+    panel's `_refresh_budget_block` stays the only caller.
     """
     if numbers is None:
         return BudgetCheck(write=None, credits=None, error=None, start=False)

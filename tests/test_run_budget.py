@@ -18,7 +18,6 @@ from decimal import Decimal
 from module_loader import load
 
 contracts = load("helpers/contracts.py", "contracts")
-formats = load("helpers/formats.py", "formats")
 run_budget = load("helpers/run_budget.py", "run_budget")
 
 PENDING_BOARD = (
@@ -365,25 +364,26 @@ class ClassifyEstimateErrorTest(unittest.TestCase):
                     run_budget.classify_estimate_error(status, code), expected
                 )
 
-    def test_each_kind_shows_its_line_and_retry(self):
-        # AC-1.8: a refused key shows its line with no Retry; any other
-        # failure shows the failure line with Retry, BoardNotFound included
-        # until story 8 (DEV-9); a loaded estimate shows neither.
+    def test_each_kind_sets_its_failure_and_retry(self):
+        # AC-1.8: a refused key holds KEY_REFUSED with no Retry; any other
+        # failure holds FAILED with Retry, BoardNotFound included until
+        # story 8 (DEV-9); a loaded estimate holds neither. The line each
+        # kind shows: FixedCopyTest.test_every_estimate_failure_has_its_line.
         cases = (
-            ((401, None), formats.KEY_REFUSED_TEXT, False),
-            ((403, None), formats.KEY_REFUSED_TEXT, False),
-            ((404, "Board.Errors.BoardNotFound"), formats.ESTIMATE_FAILED_TEXT, True),
-            ((404, None), formats.ESTIMATE_FAILED_TEXT, True),
-            ((503, None), formats.ESTIMATE_FAILED_TEXT, True),
+            ((401, None), run_budget.KEY_REFUSED, False),
+            ((403, None), run_budget.KEY_REFUSED, False),
+            ((404, "Board.Errors.BoardNotFound"), run_budget.FAILED, True),
+            ((404, None), run_budget.FAILED, True),
+            ((503, None), run_budget.FAILED, True),
         )
-        for (status, code), line, retry in cases:
+        for (status, code), failure, retry in cases:
             with self.subTest(status=status, code=code):
                 view = loaded_view()
                 view.on_failure(run_budget.classify_estimate_error(status, code))
-                self.assertEqual(formats.estimate_failure_text(view.failure), line)
+                self.assertEqual(view.failure, failure)
                 self.assertEqual(run_budget.shows_retry(view.failure), retry)
         view = loaded_view()
-        self.assertEqual(formats.estimate_failure_text(view.failure), "")
+        self.assertIsNone(view.failure)
         self.assertFalse(run_budget.shows_retry(view.failure))
 
 

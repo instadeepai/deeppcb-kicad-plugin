@@ -39,7 +39,6 @@ def board_response(status, revisions):
         {
             "boardStatus": status,
             "boardPId": "p1",
-            "creditsCostPerMinute": 0.5,
             "workflow": workflow,
             "workflows": [workflow],
         }

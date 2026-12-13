@@ -32,6 +32,12 @@ STARTED = "started"
 RUN_START_TIMEOUT_SECONDS = 300
 
 
+def submitting_text(job_type: str) -> str:
+    """The first progress text: the panel opens its dialog with it, and
+    start_routing_job sends it as its first update."""
+    return f"Submitting your {job_type} job…"
+
+
 @dataclass
 class RoutingJobResult:
     outcome: str
@@ -61,7 +67,7 @@ def start_routing_job(
         if on_progress:
             on_progress(percent, message)
 
-    progress(25, f"Submitting your {job_type} job…")
+    progress(25, submitting_text(job_type))
     submit_response = client.submit_board(board_id, credits, job_type)
     if not submit_response.success:
         return RoutingJobResult(

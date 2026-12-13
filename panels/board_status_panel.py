@@ -120,6 +120,9 @@ class BoardStatusPanel(KiCadDockablePanel):
         self._budget_field = run_budget.BudgetFieldState()
         self._estimates = run_budget.EstimateGate()
         self._estimate_view = run_budget.EstimateView()
+        # The owed estimate read's wx.CallLater (DEV-12), stopped on close and
+        # on a key change (R-9).
+        self._owed_estimate_timer = None
 
         super().__init__(parent)
 
@@ -129,40 +132,67 @@ class BoardStatusPanel(KiCadDockablePanel):
         # once an answer applies, so no tick runs before the baseline is set.
         self._request_board_read()
 
-    def _request_board_read(self, report_errors=False, estimate=True) -> None:
+    @staticmethod
+    def _run_on_worker(label: str, call, failure, callback, *args) -> None:
+        """Run call() on a daemon thread and post callback(*args, result).
+
+        failure(error) builds the failure result: failure(None) until call()
+        returns, failure(str(e)) when call() raises, after the traceback goes
+        to the KiCad scripting console under "[DeepPCB] {label} failed:". The
+        callback is posted from a finally, so no in-flight count, gate token
+        or flag outlives a crash (challenge I-6).
+        """
+
+        def _worker():
+            result = failure(None)
+            try:
+                result = call()
+            except Exception as e:
+                print(f"[DeepPCB] {label} failed:")
+                print(traceback.format_exc())
+                result = failure(str(e))
+            finally:
+                wx.CallAfter(callback, *args, result)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _is_gone(self) -> bool:
+        """Whether the panel closed or was destroyed.
+
+        Closing KiCad's PCB Editor destroys the panel with no on_panel_close,
+        so _is_closing alone misses it. First line of every wx.CallAfter and
+        wx.CallLater target, after the gate's finish where a gate exists.
+        """
+        return self._is_closing or not self.is_valid()
+
+    def _request_board_read(self, report_errors=False, read_estimate=True) -> None:
         """Read the board on a worker and apply the answer on the UI thread.
 
         On the UI thread a dead network would freeze KiCad for the whole
-        request timeout. With estimate=False a Pending answer reads no run
-        estimate.
+        request timeout. With read_estimate=False a Pending answer reads no
+        run estimate.
         """
         client = self.client
         board_id = self.board_id
         read = self._reads.begin(client.api_key, report_errors)
+        self._run_on_worker(
+            "board read",
+            lambda: client.check_board_status(board_id),
+            lambda error: BoardStatusResponse(status=0, success=False, error=error),
+            self._on_board_read,
+            read,
+            read_estimate,
+        )
 
-        def _worker():
-            response = BoardStatusResponse(status=0, success=False)
-            try:
-                response = client.check_board_status(board_id)
-            except Exception as e:
-                print("[DeepPCB] board read failed:")
-                print(traceback.format_exc())
-                response = BoardStatusResponse(status=0, success=False, error=str(e))
-            finally:
-                # Always posted, so the in-flight count never outlives a crash.
-                wx.CallAfter(self._on_board_read, read, response, estimate)
-
-        threading.Thread(target=_worker, daemon=True).start()
-
-    def _on_board_read(self, read: PanelRead, response, estimate=True) -> None:
+    def _on_board_read(self, read: PanelRead, read_estimate: bool, response) -> None:
         # First, so the in-flight count drops for a closed panel too.
         apply, report = self._reads.finish(read, self.client.api_key)
-        if self._is_closing or not apply:
+        if not apply or self._is_gone():
             return
         # A Refresh click this read took over (owe_report) also reads the
         # estimate, even on a read that went out without one: only the
-        # automatic BoardNotFound loop needs estimate=False (DEV-13).
-        self.load_board_status(response, report, estimate or report)
+        # automatic BoardNotFound loop needs read_estimate=False (DEV-13).
+        self.load_board_status(response, report, read_estimate or report)
         # Idempotent. Started from an applied answer rather than in __init__,
         # so no tick weighs revisions before a panel read could set the
         # baseline. A failed answer applies too, so a panel opened offline
@@ -171,7 +201,7 @@ class BoardStatusPanel(KiCadDockablePanel):
 
     def _on_tick_read(self, response, stamp: int) -> None:
         """A sync tick's answer: dropped when a newer read already applied."""
-        if self._is_closing:
+        if self._is_gone():
             return
         if self._reads.accept_tick(stamp):
             self.load_board_status(response)
@@ -293,10 +323,11 @@ class BoardStatusPanel(KiCadDockablePanel):
             self.budget_label,
             self.budget_input,
         ):
-            # No bottom border: the rows sit 5 px apart. With the failure row
-            # and the AC-1.9 sentence below, every state fits a 420 px tall
-            # pane, an AC-1.4 message with a failure line and Retry included
-            # (414 px), as the story 2 harness renders measure.
+            # No bottom border: the rows sit 5 px apart. With Advanced
+            # Settings collapsed and no solution offer, every block state
+            # fits a 420 px tall pane, an AC-1.4 message with a failure line
+            # and Retry included (414 px, PR 1 harness). Taller combined
+            # states raise the AUI pane's MinSize to the sizer's (DEV-17).
             grid.Add(
                 window, 0, wx.LEFT | wx.RIGHT | wx.TOP | wx.ALIGN_CENTER_VERTICAL, 5
             )
@@ -520,7 +551,7 @@ class BoardStatusPanel(KiCadDockablePanel):
 
         main_sizer.Add(button_sizer, 0, wx.ALL | wx.EXPAND, 5)
 
-    def load_board_status(self, response, report_errors=False, estimate=True):
+    def load_board_status(self, response, report_errors=False, read_estimate=True):
         """Display one board read: a panel read's answer, or the tick's.
 
         Never reads the board itself; reads run on workers
@@ -528,15 +559,12 @@ class BoardStatusPanel(KiCadDockablePanel):
 
         report_errors is set only for user-initiated refreshes: a modal from a
         background tick would reappear every few seconds. A Pending answer
-        also reads the run estimate unless estimate is False (FR-1).
+        also reads the run estimate unless read_estimate is False (FR-1).
         """
-        if self._is_closing:
+        if self._is_gone():
             return
 
         try:
-            if not self.status_text or not self.status_text.GetParent():
-                return
-
             if response.success and response.board:
                 self.deeppcb_board = response.board
 
@@ -598,7 +626,7 @@ class BoardStatusPanel(KiCadDockablePanel):
                     )
 
                 self._budget_field.on_status(board_status)
-                if board_status == run_budget.PENDING and estimate:
+                if board_status == run_budget.PENDING and read_estimate:
                     # Refresh reads at once, even after a refused key; every
                     # other refresh is automatic.
                     self._request_estimate(automatic=not report_errors)
@@ -703,7 +731,8 @@ class BoardStatusPanel(KiCadDockablePanel):
             self.update_panel_size()
 
     def _set_routing_setup_visible(self, visible: bool) -> None:
-        # Start Routing follows run_budget.start_enabled, never visibility.
+        # Start Routing follows run_budget.check_budget
+        # (_refresh_budget_block), never visibility.
         self.routing_setup_panel.Show(visible)
 
     def on_stop_resume(self, event):
@@ -782,39 +811,44 @@ class BoardStatusPanel(KiCadDockablePanel):
         job_type = self.job_type
         self._estimate_view.on_begin()
         self._refresh_budget_block()
-
-        def _worker():
-            response = RunEstimateResponse(status=0, success=False)
-            try:
-                response = client.get_run_estimate(board_id, job_type)
-            except Exception as e:
-                print("[DeepPCB] run estimate read failed:")
-                print(traceback.format_exc())
-                response = RunEstimateResponse(status=0, success=False, error=str(e))
-            finally:
-                # Always posted, so no gate token outlives a crash.
-                wx.CallAfter(self._on_estimate_loaded, token, api_key, response)
-
-        threading.Thread(target=_worker, daemon=True).start()
+        self._run_on_worker(
+            "run estimate read",
+            lambda: client.get_run_estimate(board_id, job_type),
+            lambda error: RunEstimateResponse(status=0, success=False, error=error),
+            self._on_estimate_loaded,
+            token,
+            api_key,
+        )
 
     def _on_estimate_loaded(self, token: int, api_key, response) -> None:
         # First, and before the owed read takes a token, so the coalesced
         # result still applies and a closed panel's count drops too.
         apply, owed = self._estimates.finish(token, self.client.api_key)
-        # Closing KiCad's PCB Editor destroys the panel with no
-        # on_panel_close, so a dead field also means the panel is gone.
-        if self._is_closing or not self.budget_input:
+        if self._is_gone():
             return
         if apply:
             self._apply_estimate(api_key, response)
         if owed:
             # Later, not now: a read sent at once would turn Start off again
             # before the user could click the result that just applied.
-            wx.CallLater(OWED_ESTIMATE_DELAY_MS, self._send_owed_estimate)
+            # Stored, so close and a key change stop it (R-9); a newer owed
+            # read replaces an older one still waiting.
+            self._stop_owed_estimate_timer()
+            self._owed_estimate_timer = wx.CallLater(
+                OWED_ESTIMATE_DELAY_MS, self._send_owed_estimate
+            )
+
+    def _stop_owed_estimate_timer(self) -> None:
+        if self._owed_estimate_timer is not None:
+            self._owed_estimate_timer.Stop()
+            self._owed_estimate_timer = None
 
     def _send_owed_estimate(self) -> None:
-        if self._is_closing or not self.budget_input:
+        # The guard stays beside the stored timer as a second line of
+        # defence.
+        if self._is_gone():
             return
+        self._owed_estimate_timer = None
         if self._board_is_pending():
             self._request_estimate(automatic=True)
 
@@ -833,7 +867,7 @@ class BoardStatusPanel(KiCadDockablePanel):
             elif failure == run_budget.BOARD_UNREADABLE:
                 # Story 8 adds the EC-3 view. The board read's Pending answer
                 # reads no estimate, so a board that reads fine cannot loop.
-                self._request_board_read(estimate=False)
+                self._request_board_read(read_estimate=False)
             view.on_failure(failure)
         self._refresh_budget_block()
 
@@ -922,7 +956,7 @@ class BoardStatusPanel(KiCadDockablePanel):
 
         progress = wx.ProgressDialog(
             "Starting Routing",
-            f"Submitting your {self.job_type} job…",
+            routing_jobs.submitting_text(self.job_type),
             maximum=100,
             parent=self._frame,
             style=wx.PD_APP_MODAL | wx.PD_AUTO_HIDE | wx.PD_SMOOTH,
@@ -1002,6 +1036,8 @@ class BoardStatusPanel(KiCadDockablePanel):
             self.client = DeepPCBClient(self.swagger_url, self.api_key)
             # The held estimate belongs to the old key's account (EC-8). A
             # saved key, the refused one included, reads automatically again.
+            # An owed read waiting on its timer belongs to the old key too.
+            self._stop_owed_estimate_timer()
             self._estimate_view.on_key_change()
             self._estimates.on_key_change()
             # Reads with the new client; answers still in flight for the old
@@ -1175,8 +1211,9 @@ class BoardStatusPanel(KiCadDockablePanel):
     def on_panel_close(self):
         """Cleanup when panel is closed - stops all processing."""
         self._is_closing = True
-        # A late estimate result is dropped (R-9).
+        # A late estimate result is dropped, and no owed read goes out (R-9).
         self._estimates.close()
+        self._stop_owed_estimate_timer()
         self._sync.stop()
 
         if self._on_panel_closed_callback:
