@@ -212,7 +212,9 @@ ACTIVE_STATES = RUNNING_STATES + STARTING_STATES
 TERMINAL_STATES = ("Stopped", "StopFailed", "Failed", "Done")
 # A Stop the server took, until the run ends (AC-3.9).
 STOPPING_STATES = ("StopRequested",)
-# The fast poll keys on these; auto-render and Stop stay on ACTIVE_STATES.
+# Story 6 points poll_interval_seconds (helpers/solution_sync.py) at these
+# (AC-3.9); until then the fast poll reads ACTIVE_STATES. Auto-render and Stop
+# stay on ACTIVE_STATES.
 FAST_POLL_STATES = ACTIVE_STATES + STOPPING_STATES
 
 

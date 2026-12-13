@@ -113,6 +113,10 @@ class BoardStatusPanel(KiCadDockablePanel):
         self._is_closing = False
         # When the rating prompt opens on its own (AC-3.10, AC-3.11).
         self._rating = run_card.RatingGate()
+        # The card update_stop_resume_button last painted; the button's click
+        # dispatches on it, so the click follows the label on screen even
+        # when a read failed before the repaint (review C-4).
+        self._painted_card = self._card_state()
         self._on_panel_closed_callback = on_panel_closed
         self._on_new_board_requested = on_new_board_requested
         self._on_open_chat_requested = on_open_chat_requested
@@ -314,9 +318,9 @@ class BoardStatusPanel(KiCadDockablePanel):
 
         self.card_line_label = wx.StaticText(status_panel, label="")
         self.card_line_label.Hide()
-        status_details_sizer.Add(
-            self.card_line_label, 0, wx.LEFT | wx.RIGHT | wx.TOP | wx.CENTER, 5
-        )
+        # v1.3.0's border on every side, so a line shown with no button
+        # (Paused) keeps 10 px to the card's bottom edge (review D-3).
+        status_details_sizer.Add(self.card_line_label, 0, wx.ALL | wx.CENTER, 5)
 
         self.stop_resume_btn = wx.Button(status_panel, label="Stop")
         self.stop_resume_btn.Bind(wx.EVT_BUTTON, self.on_stop_resume)
@@ -509,12 +513,9 @@ class BoardStatusPanel(KiCadDockablePanel):
         """The do-not-edit warning, the current solution, and the pending-solution offer."""
         # Its text follows the card (update_stop_resume_button, AC-3.7).
         self.info_label = wx.StaticText(self, label=formats.DO_NOT_EDIT_TEXT)
-        # The pending solution line's grey in a dark theme, where v1.3.0's
-        # (100, 100, 100) read dim (DEV-27).
-        if is_dark_theme():
-            self.info_label.SetForegroundColour(wx.Colour(180, 180, 180))
-        else:
-            self.info_label.SetForegroundColour(wx.Colour(100, 100, 100))
+        # v1.3.0's info grey in both themes (review scope creep: the plan
+        # names no dark colour for the note).
+        self.info_label.SetForegroundColour(wx.Colour(100, 100, 100))
         font = self.info_label.GetFont()
         font.SetPointSize(font.GetPointSize() - 1)
         font.SetStyle(wx.FONTSTYLE_ITALIC)
@@ -745,6 +746,9 @@ class BoardStatusPanel(KiCadDockablePanel):
             self.stop_resume_btn.SetLabel(CARD_BUTTON_LABELS[card.button_action])
             self.stop_resume_btn.Enable(card.button_enabled)
             self.stop_resume_btn.Show()
+        # Right after the button changes, so the click reads the card its
+        # label came from (review C-4).
+        self._painted_card = card
         if card.tooltip is None:
             self.stop_resume_btn.UnsetToolTip()
         else:
@@ -816,10 +820,11 @@ class BoardStatusPanel(KiCadDockablePanel):
     def on_stop_resume(self, event):
         """The shared Stop/New Job button.
 
-        Dispatches on the action that labels the button (run_card.card_state),
-        so the label and the click cannot disagree (challenge I-5).
+        Dispatches on the card that labels the button (the last one
+        update_stop_resume_button painted), so the label and the click
+        cannot disagree (challenge I-5, review C-4).
         """
-        action = self._card_state().button_action
+        action = self._painted_card.button_action
         if action == run_card.STOP:
             try:
                 response = self.client.stop_board(self.board_id)

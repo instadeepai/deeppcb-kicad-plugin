@@ -220,17 +220,28 @@ class SolutionSync:
             self._ui_sink(self._on_status, response, stamp)
             if is_new and not should_render:
                 self._ui_sink(self._on_solution_available, latest.revision_number)
-            elif should_render and download_result and download_result.get("success"):
+            elif should_render:
+                # A failed download goes to the panel too: the revision is
+                # claimed, so the panel's render failure handling must offer
+                # it, on the UI thread and with no modal (NFH-3, review C-1).
                 self._ui_sink(self._on_render, latest, download_result)
         except Exception:
             # A failed tick is transient; the next one retries.
             pass
 
     def _loop(self) -> None:
+        last_tick = time.time()
         while not self._is_cancelled():
-            deadline = time.time() + self.poll_interval_seconds()
-            while not self._is_cancelled() and time.time() < deadline:
+            # The interval is read again every second, so a bump_window() or
+            # a board that turned active shortens a wait already under way:
+            # a run started from the panel or by Cooper counts down within
+            # 5 s instead of after the idle 60 s (review C-2).
+            while (
+                not self._is_cancelled()
+                and time.time() < last_tick + self.poll_interval_seconds()
+            ):
                 time.sleep(1)
             if self._is_cancelled():
                 break
+            last_tick = time.time()
             self.tick()

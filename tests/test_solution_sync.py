@@ -14,6 +14,7 @@
 
 import json
 import unittest
+from unittest import mock
 
 from package_loader import load_package_module
 
@@ -149,12 +150,77 @@ class BaselineTest(unittest.TestCase):
 
     def test_board_with_no_revision(self):
         # Story 1 AC: a board with no revision still sets the baseline, and
-        # its first revision counts as new.
-        response = board_response("Running", ())
-        recorder = Recorder(response)
-        recorder.sync.set_baseline(response.board)
+        # its first revision counts as new (review C-5: the tick proves it).
+        opened = board_response("Running", ())
+        recorder = Recorder(board_response("Stopped", (1,)))
+        recorder.sync.set_baseline(opened.board)
         self.assertTrue(recorder.sync.baseline_set)
         self.assertIsNone(recorder.sync.handled)
+        recorder.sync.tick()
+        self.assertEqual(recorder.kinds(), ["status", "offer"])
+        self.assertEqual(recorder.posts[1][1], 1)
+
+
+class FailedDownloadTest(unittest.TestCase):
+    def test_failed_download_reaches_the_panel(self):
+        # Story AC, NFH-3 (review C-1): the tick claims a revision it may
+        # render, and its download fails. The failure goes to the panel's
+        # render callback, which offers the revision with no modal, instead
+        # of leaving it claimed and never offered.
+        recorder = Recorder(board_response("Running", (0, 1, 2)))
+        recorder.sync.set_baseline(board_response("Running", (0, 1)).board)
+        failure = {"success": False, "status": 502, "error": "Download failed: "}
+        recorder.sync.download = lambda revision_number: failure
+        recorder.sync.tick()
+        self.assertEqual(recorder.kinds(), ["status", "render"])
+        _kind, revision, result = recorder.posts[1]
+        self.assertEqual(revision.revision_number, 2)
+        self.assertIs(result, failure)
+        self.assertEqual(recorder.sync.handled.revision_number, 2)
+
+
+class FakeClock:
+    """Stands in for solution_sync's time module. sleep() moves the clock and
+    runs each (second, action) event the clock reaches, in order."""
+
+    def __init__(self, events=()):
+        self.start = 1000.0
+        self.now = self.start
+        self.events = list(events)
+
+    def time(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+        while self.events and self.start + self.events[0][0] <= self.now:
+            self.events.pop(0)[1]()
+
+
+class LoopTest(unittest.TestCase):
+    def first_tick(self, events):
+        """Seconds from the loop's start to its first tick, on a Pending
+        board seeded at open (the idle 60 s rate)."""
+        response = board_response("Pending", (0,))
+        recorder = Recorder(response)
+        sync = recorder.sync
+        sync.set_baseline(response.board)
+        clock = FakeClock((second, getattr(sync, name)) for second, name in events)
+        ticks = []
+        sync.tick = lambda: ticks.append(clock.now - clock.start)
+        sync._is_cancelled = lambda: bool(ticks)
+        with mock.patch.object(sync_module, "time", clock):
+            sync._loop()
+        return ticks[0]
+
+    def test_idle_board_waits_the_idle_interval(self):
+        self.assertEqual(self.first_tick(()), sync_module.IDLE_POLL_INTERVAL_SECONDS)
+
+    def test_bump_shortens_the_wait_under_way(self):
+        # Story Objective, AC-3.5, FR-4 (review C-2): Start Routing or a
+        # Cooper turn bumps the window 5 s into the idle wait; the next tick
+        # comes within 5 s, not at 60 s.
+        self.assertLessEqual(self.first_tick([(5, "bump_window")]), 10)
 
 
 class TickStampTest(unittest.TestCase):

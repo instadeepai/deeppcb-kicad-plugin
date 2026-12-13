@@ -13,7 +13,6 @@
 # limitations under the License.
 
 import os
-import wx
 import pcbnew
 import time
 from .helpers import DeepPCBClient
@@ -24,6 +23,11 @@ def download_and_save_board(
 ):
     """
     Download a board revision and save it to a file.
+
+    Opens no dialog: a tick runs this on its worker thread, where wx allows no
+    GUI call. The returned "error" reaches BoardStatusPanel._render_revision,
+    which shows "Render Error" for Render Solution and the pending solution
+    line for a background render (NFH-3, review C-1).
 
     Parameters:
         client: DeepPCBClient instance
@@ -52,17 +56,12 @@ def download_and_save_board(
                 "message": "Board downloaded and saved successfully",
             }
         except Exception as e:
-            wx.MessageBox(f"Error saving file: {e}", "Error", wx.OK | wx.ICON_ERROR)
             return {
                 "success": False,
                 "status": response.status,
                 "error": f"Failed to save file: {e}",
             }
     else:
-        wx.MessageBox(
-            f"Download failed with status code: {response.status}",
-            f"Response: {response.error}",
-        )
         return {
             "success": False,
             "status": response.status,
@@ -196,13 +195,16 @@ def create_track_from_dict(board, track_dict):
     return None
 
 
-def update_footprint_positions(board, footprint_dicts):
+def plan_footprint_updates(board, footprint_dicts):
     """
-    Update positions and rotations of existing footprints on the board.
-    Matches footprints by their UUID (tstamp) and updates their position and rotation.
+    Match the solution's footprints to the board's by UUID (tstamp) and build
+    each one's new position, orientation and layer. Changes nothing, so bad
+    footprint data raises before the board is touched.
 
     Returns:
-        tuple: (updated_count, not_found_list)
+        tuple: (updates, not_found_list); each update is (footprint,
+        position or None, orientation or None, layer id or None), for
+        apply_footprint_updates
     """
     # Build a map of existing footprints by UUID (tstamp)
     existing_footprints = {}
@@ -212,7 +214,7 @@ def update_footprint_positions(board, footprint_dicts):
 
     print(f"Found {len(existing_footprints)} footprints on current board")
 
-    updated_count = 0
+    updates = []
     not_found = []
 
     for fp_dict in footprint_dicts:
@@ -228,31 +230,42 @@ def update_footprint_positions(board, footprint_dicts):
         tstamp_clean = str(tstamp).strip('"').strip("'")
 
         if tstamp_clean in existing_footprints:
-            footprint = existing_footprints[tstamp_clean]
-
+            position = None
             if "at" in fp_dict:
                 at = fp_dict["at"]
                 position = pcbnew.VECTOR2I(
                     pcbnew.FromMM(float(at["x"])), pcbnew.FromMM(float(at["y"]))
                 )
-                footprint.SetPosition(position)
 
+            orientation = None
             if "rotation" in fp_dict:
                 rotation_degrees = float(fp_dict["rotation"])
-                footprint.SetOrientation(
-                    pcbnew.EDA_ANGLE(rotation_degrees, pcbnew.DEGREES_T)
-                )
+                orientation = pcbnew.EDA_ANGLE(rotation_degrees, pcbnew.DEGREES_T)
 
+            layer_id = None
             if "layer" in fp_dict:
-                layer_id = board.GetLayerID(fp_dict["layer"])
-                if layer_id != pcbnew.UNDEFINED_LAYER:
-                    footprint.SetLayer(layer_id)
+                found_layer = board.GetLayerID(fp_dict["layer"])
+                if found_layer != pcbnew.UNDEFINED_LAYER:
+                    layer_id = found_layer
 
-            updated_count += 1
+            updates.append(
+                (existing_footprints[tstamp_clean], position, orientation, layer_id)
+            )
         else:
             not_found.append(f"{reference} (UUID: {tstamp_clean[:8]}...)")
 
-    return updated_count, not_found
+    return updates, not_found
+
+
+def apply_footprint_updates(updates) -> None:
+    """Move the footprints plan_footprint_updates matched."""
+    for footprint, position, orientation, layer_id in updates:
+        if position is not None:
+            footprint.SetPosition(position)
+        if orientation is not None:
+            footprint.SetOrientation(orientation)
+        if layer_id is not None:
+            footprint.SetLayer(layer_id)
 
 
 def _detach_track(board, track) -> None:
@@ -306,26 +319,37 @@ def load_and_render_board(solution_filename):
     track_dicts = extract_tracks_from_sexp(parsed_data)
     footprint_dicts = extract_footprints_from_sexp(parsed_data)
 
+    # Build every new track and footprint move before the first change, so a
+    # solution that fails to load leaves the board as it was and the pending
+    # solution line tells the truth; KiCad keeps no undo entry for these
+    # edits (review C-3).
+    new_tracks = []
+    for index, track_dict in enumerate(track_dicts, start=1):
+        track = create_track_from_dict(board, track_dict)
+        if track is None:
+            raise ValueError(
+                f"Could not build track {index} of {len(track_dicts)} "
+                "from the solution file"
+            )
+        new_tracks.append(track)
+    footprint_updates, not_found = plan_footprint_updates(board, footprint_dicts)
+
     existing_tracks = list(board.GetTracks())
     for track in existing_tracks:
         _detach_track(board, track)
 
-    # Create and add tracks from the solution file
-    added_count = 0
-    for track_dict in track_dicts:
-        track = create_track_from_dict(board, track_dict)
+    # Add the tracks from the solution file
+    for track in new_tracks:
         print(
             f"Track created: {track.GetStart()}, {track.GetEnd()}, {track.GetWidth()}, {track.GetLayer()}, {track.GetNet()}"
         )
-        if track:
-            board.Add(track)
-            added_count += 1
+        board.Add(track)
 
-    print(f"Added {added_count} tracks from solution file")
+    print(f"Added {len(new_tracks)} tracks from solution file")
 
     # Update footprint positions and rotations
-    updated_count, not_found = update_footprint_positions(board, footprint_dicts)
-    print(f"Updated {updated_count} footprint positions from solution file")
+    apply_footprint_updates(footprint_updates)
+    print(f"Updated {len(footprint_updates)} footprint positions from solution file")
     if not_found:
         print(
             f'Warning: {len(not_found)} footprints not found on current board: {", ".join(not_found)}'

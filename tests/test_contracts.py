@@ -593,8 +593,9 @@ class StatusTuplesTest(unittest.TestCase):
         )
 
     def test_stopping_polls_fast(self):
-        # AC-3.9: StopRequested polls at the active rate, yet stays out of
-        # ACTIVE_STATES, which also enables Stop and auto-render.
+        # AC-3.9: StopRequested joins the fast poll tuple, which story 6
+        # points poll_interval_seconds at, yet stays out of ACTIVE_STATES,
+        # which also enables Stop and auto-render.
         self.assertEqual(contracts.STOPPING_STATES, ("StopRequested",))
         self.assertIn("StopRequested", contracts.FAST_POLL_STATES)
         self.assertNotIn("StopRequested", contracts.ACTIVE_STATES)

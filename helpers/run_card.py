@@ -73,19 +73,22 @@ class CardLine:
 
 @dataclass(frozen=True)
 class CardState:
+    """Built with the status word and the action by position and every other
+    field by keyword, so each branch names what it sets (review D-4)."""
+
     # None leaves the panel's own word ("Loading...", "Unavailable").
     status_word: Optional[str]
     button_action: str
-    button_enabled: bool
+    button_enabled: bool = False
     # Whether the do-not-edit note adds "Stop returns the unused credits."
     # (AC-3.7).
-    budget_note: bool
-    paused_until: Optional[datetime]
+    budget_note: bool = False
+    paused_until: Optional[datetime] = None
     # Derived again on every read; the panel never sets the line from
     # anywhere else. None hides it.
-    line: Optional[CardLine]
+    line: Optional[CardLine] = None
     # None: the panel calls UnsetToolTip().
-    tooltip: Optional[str]
+    tooltip: Optional[str] = None
 
 
 def _budget(head: Any) -> Optional[Decimal]:
@@ -140,9 +143,9 @@ def card_state(
     whatever the last read said, also with no read at all.
     """
     if unreadable is not None:
-        return CardState(None, NEW_JOB, True, False, None, None, None)
+        return CardState(None, NEW_JOB, button_enabled=True)
     if board is None:
-        return CardState(None, NONE, False, False, None, None, None)
+        return CardState(None, NONE)
 
     paused_until = board.awaits_system_resume_until
     if paused_until is not None:
@@ -151,11 +154,8 @@ def card_state(
         return CardState(
             PAUSED_STATUS_WORD,
             NONE,
-            False,
-            False,
-            paused_until,
-            CardLine(PAUSED_LINE, paused_until),
-            None,
+            paused_until=paused_until,
+            line=CardLine(PAUSED_LINE, paused_until),
         )
 
     status_word = board.board_status
@@ -163,16 +163,20 @@ def card_state(
     if board.is_running():
         progress = run_progress(board, now)
         line = CardLine(RUN_LINE, progress) if progress is not None else None
-        return CardState(status_word, STOP, True, took_budget, None, line, None)
+        return CardState(
+            status_word, STOP, button_enabled=True, budget_note=took_budget, line=line
+        )
     if board.is_starting():
-        return CardState(status_word, STOP, True, took_budget, None, None, None)
+        return CardState(
+            status_word, STOP, button_enabled=True, budget_note=took_budget
+        )
     if board.is_finished():
         # StopFailed included (AC-3.10, D-2).
-        return CardState(status_word, NEW_JOB, True, False, None, None, None)
+        return CardState(status_word, NEW_JOB, button_enabled=True)
     if board.is_pre_run():
-        return CardState(status_word, NONE, False, False, None, None, None)
+        return CardState(status_word, NONE)
     # StopRequested, or a status this plugin does not know: Stop, disabled.
-    return CardState(status_word, STOP, False, False, None, None, None)
+    return CardState(status_word, STOP)
 
 
 class RatingGate:
