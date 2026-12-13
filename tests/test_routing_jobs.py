@@ -1,0 +1,514 @@
+# Copyright 2026 InstaDeep Ltd. All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+import json
+import unittest
+from decimal import Decimal
+
+from module_loader import REPO_ROOT, load
+
+contracts = load("helpers/contracts.py", "contracts")
+formats = load("helpers/formats.py", "formats")
+routing_jobs = load("helpers/routing_jobs.py", "routing_jobs")
+
+PENDING_AGAIN_FIXTURE = REPO_ROOT / "tests" / "fixtures" / "board_pending_again.json"
+
+# The spec's 400 body (API Endpoints, Confirm a run).
+INSUFFICIENT_BODY = (
+    '{"statusCode": 400, "status": "failure",'
+    ' "errorCode": "Board.Errors.InsufficientBalance",'
+    ' "errorMessage": "This run needs 45 credits; your balance is 0 credits. Open the'
+    " DeepPCB web app and accept the Terms of Service to receive your welcome"
+    ' credits.", "creditsNeeded": 45.0, "balanceInCredits": 0.0}'
+)
+ACCEPTED_BODY = (
+    '{"routingAnomalies": [], "placementAnomalies": [],'
+    ' "run": {"creditsReserved": 45.0}}'
+)
+FREE_BODY = '{"routingAnomalies": [], "placementAnomalies": [], "run": null}'
+
+
+def accepted(body: str = ACCEPTED_BODY):
+    return contracts.BoardSubmitResponse.from_result(
+        {"status": 200, "success": True, "response": body}
+    )
+
+
+def refused(status: int, body: str):
+    """A non-2xx confirm answer, shaped as http_helpers.make_request shapes it."""
+    try:
+        error_body = contracts.parse_json(body)
+    except ValueError:
+        error_body = None
+    if not isinstance(error_body, dict):
+        error_body = None
+    result = {
+        "status": status,
+        "success": False,
+        "response": body,
+        "error_code": error_body.get("errorCode") if error_body else None,
+        "error_message": error_body.get("errorMessage") if error_body else None,
+        "error_body": error_body,
+    }
+    if error_body is not None and "errorMessage" in error_body:
+        result["response"] = error_body["errorMessage"]
+    return contracts.BoardSubmitResponse.from_result(result)
+
+
+def synthetic(status: int, text: str):
+    """A timeout or network failure: make_request's answer has no error fields."""
+    return contracts.BoardSubmitResponse.from_result(
+        {"status": status, "success": False, "response": text}
+    )
+
+
+def board_text(status: str, reserved=45.0) -> str:
+    entry = {"jobType": "Routing", "creditsReserved": reserved, "revisions": []}
+    return json.dumps(
+        {
+            "boardStatus": status,
+            "boardPId": "p1",
+            "workflow": entry,
+            "workflows": [entry],
+        }
+    )
+
+
+def read(text: str):
+    """A board read answer, the body parsed as the client parses it."""
+    return contracts.BoardStatusResponse(
+        status=200,
+        success=True,
+        board=contracts.DeepPCBBoard.from_dict(contracts.parse_json(text)),
+        raw_response=text,
+    )
+
+
+def board_read(status: str, reserved=45.0):
+    return read(board_text(status, reserved))
+
+
+def failed_read():
+    return contracts.BoardStatusResponse(
+        status=408, success=False, error="Request timed out."
+    )
+
+
+class FakeClock:
+    """A monotonic clock that only `sleep` (and a slow read) moves."""
+
+    def __init__(self):
+        self.now = 1000.0
+        self.sleeps = []
+
+    def clock(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        self.now += seconds
+
+
+class FakeClient:
+    """Scripted answers and call counters. The last board answer repeats once
+    the script runs out; each read moves the clock by `read_seconds`."""
+
+    def __init__(self, confirm, reads=(), clock=None, read_seconds=0):
+        self.confirm = confirm
+        self.reads = list(reads)
+        self.clock = clock
+        self.read_seconds = read_seconds
+        self.submits = []
+        self.read_calls = []
+
+    def submit_board(self, board_id, credits, job_type):
+        self.submits.append((board_id, credits, job_type))
+        return self.confirm
+
+    def check_board_status(self, board_id, **kwargs):
+        self.read_calls.append(kwargs)
+        if self.clock is not None:
+            self.clock.now += self.read_seconds
+        if len(self.reads) > 1:
+            return self.reads.pop(0)
+        return self.reads[0]
+
+
+class StartRoutingJobTest(unittest.TestCase):
+    def start(self, confirm, reads=(), credits=45, read_seconds=0):
+        """Run one start; F-6: every case sends exactly 1 confirm."""
+        clock = FakeClock()
+        client = FakeClient(confirm, reads, clock, read_seconds)
+        progress = []
+        result = routing_jobs.start_routing_job(
+            client,
+            "b1",
+            credits,
+            "Routing",
+            on_progress=lambda percent, text: progress.append((percent, text)),
+            sleep=clock.sleep,
+            clock=clock.clock,
+        )
+        self.assertEqual(len(client.submits), 1)
+        self.assertEqual(client.submits[0], ("b1", credits, "Routing"))
+        return result, client, clock, progress
+
+    def test_confirm_sent_once(self):
+        # F-6, AC-2.9, R-3: a lost confirm answer leads to one board read,
+        # never a second send, whatever the read shows.
+        for reads in ([board_read("Pending")], [failed_read()]):
+            with self.subTest(reads=reads[0].success):
+                result, client, _, _ = self.start(
+                    synthetic(504, "Gateway Timeout"), reads
+                )
+                self.assertEqual(result.outcome, routing_jobs.UNCONFIRMED)
+                self.assertEqual(len(client.read_calls), 1)
+
+    def test_started_after_starting(self):
+        # AC-2.10, D-10: the wait reads every second and ends on Running.
+        result, client, clock, progress = self.start(
+            accepted(),
+            [board_read("Starting"), board_read("Starting"), board_read("Running")],
+        )
+        self.assertEqual(result.outcome, routing_jobs.STARTED)
+        self.assertEqual(result.board_status, "Running")
+        self.assertEqual(result.credits_reserved, Decimal("45.0"))
+        self.assertTrue(result.submitted)
+        self.assertTrue(result.accepted)
+        self.assertEqual(len(client.read_calls), 3)
+        self.assertEqual(clock.sleeps, [1, 1])
+        # Update(100) hides the panel's dialog: only once the run started.
+        self.assertEqual(progress[-1], (100, "Run started"))
+
+    def test_receiving_revisions_counts_as_started(self):
+        # AC-2.10: Running or ReceivingRevisions both mean the run started.
+        result, _, _, _ = self.start(
+            accepted(), [board_read("Starting"), board_read("ReceivingRevisions")]
+        )
+        self.assertEqual(result.outcome, routing_jobs.STARTED)
+        self.assertEqual(result.board_status, "ReceivingRevisions")
+
+    def test_ended_statuses(self):
+        # AC-2.10: Failed, Stopped, StopFailed or Done end the wait; the
+        # card shows the status, and the dialog never reaches 100.
+        for status in ("Failed", "Stopped", "StopFailed", "Done"):
+            with self.subTest(status=status):
+                result, _, _, progress = self.start(
+                    accepted(), [board_read("Starting"), board_read(status)]
+                )
+                self.assertEqual(result.outcome, routing_jobs.ENDED)
+                self.assertEqual(result.board_status, status)
+                self.assertTrue(result.submitted)
+                self.assertNotIn(100, [percent for percent, _ in progress])
+
+    def test_pending_again_returns_credits(self):
+        # AC-2.10: a board that turns Pending again (the synthetic fixture
+        # holds the given-up entry) never started; its credits come back.
+        text = PENDING_AGAIN_FIXTURE.read_text(encoding="utf-8")
+        result, _, _, progress = self.start(
+            accepted(), [board_read("Starting"), read(text)]
+        )
+        self.assertEqual(result.outcome, routing_jobs.NOT_STARTED)
+        self.assertEqual(result.board_status, "Pending")
+        self.assertEqual(result.credits_reserved, Decimal("45.0"))
+        self.assertEqual(
+            result.credits_reserved,
+            contracts.parse_json(text)["workflow"]["creditsReserved"],
+        )
+        self.assertFalse(result.submitted)
+        self.assertTrue(result.accepted)
+        self.assertNotIn(100, [percent for percent, _ in progress])
+        self.assertEqual(
+            formats.start_outcome_text(result.outcome, result.credits_reserved),
+            "The run could not start. Its 45 credits are back in your balance.",
+        )
+
+    def test_free_run_has_no_credits_clause(self):
+        # AC-2.10, FR-2: a free run sends no budget and reserves nothing
+        # (run is null, the entry reserves 0), so no credits clause shows.
+        result, client, _, _ = self.start(
+            accepted(FREE_BODY),
+            [board_read("Starting", reserved=0.0), board_read("Pending", 0.0)],
+            credits=None,
+        )
+        self.assertEqual(result.outcome, routing_jobs.NOT_STARTED)
+        self.assertIsNone(result.credits_reserved)
+        self.assertEqual(
+            formats.start_outcome_text(result.outcome, result.credits_reserved),
+            "The run could not start.",
+        )
+
+    def test_still_starting_after_300_seconds(self):
+        # AC-2.10, R-8: the wait gives up at 300 s on the monotonic clock; a
+        # failed or slow read counts as still Starting until then.
+        result, client, clock, progress = self.start(
+            accepted(), [board_read("Starting")]
+        )
+        self.assertEqual(result.outcome, routing_jobs.STILL_STARTING)
+        self.assertEqual(result.credits_reserved, Decimal("45.0"))
+        self.assertTrue(result.submitted)
+        self.assertEqual(clock.now - 1000.0, 300)
+        self.assertEqual(len(client.read_calls), 301)
+        self.assertNotIn(100, [percent for percent, _ in progress])
+
+        result, client, clock, _ = self.start(
+            accepted(), [failed_read()], read_seconds=10
+        )
+        self.assertEqual(result.outcome, routing_jobs.STILL_STARTING)
+        self.assertEqual(result.credits_reserved, Decimal("45.0"))
+        self.assertGreaterEqual(clock.now - 1000.0, 300)
+        self.assertLess(clock.now - 1000.0, 300 + 11)
+        self.assertEqual(len(client.read_calls), 28)
+
+    def test_uncertain_confirm_pending_is_unconfirmed(self):
+        # AC-2.9: a timeout, a network or TLS failure or a server error, then
+        # a board still Pending: nothing started, nothing is assumed.
+        for confirm in (
+            synthetic(408, "Request timed out."),
+            synthetic(495, "Could not verify the TLS certificate."),
+            synthetic(503, "Connection failed: refused"),
+            refused(500, "<html>Internal Server Error</html>"),
+            refused(502, "Bad Gateway"),
+        ):
+            with self.subTest(status=confirm.status):
+                result, client, clock, _ = self.start(confirm, [board_read("Pending")])
+                self.assertEqual(result.outcome, routing_jobs.UNCONFIRMED)
+                self.assertEqual(result.board_status, "Pending")
+                self.assertEqual(result.message, "")
+                self.assertFalse(result.submitted)
+                self.assertFalse(result.accepted)
+                self.assertEqual(len(client.read_calls), 1)
+                self.assertEqual(clock.sleeps, [])
+
+    def test_uncertain_confirm_failed_read_is_unconfirmed(self):
+        # AC-2.9: the read-back fails too, so the start stays unconfirmed.
+        result, client, _, _ = self.start(
+            synthetic(408, "Request timed out."), [failed_read()]
+        )
+        self.assertEqual(result.outcome, routing_jobs.UNCONFIRMED)
+        self.assertIsNone(result.board_status)
+        self.assertEqual(len(client.read_calls), 1)
+
+    def test_uncertain_confirm_starting_enters_wait(self):
+        # AC-2.9: a board that left Pending counts as started, and AC-2.10
+        # applies; the reserved credits come from the first Starting read.
+        result, client, _, _ = self.start(
+            synthetic(503, "Connection failed: reset"),
+            [board_read("Starting", 40.0), board_read("Running", 40.0)],
+        )
+        self.assertEqual(result.outcome, routing_jobs.STARTED)
+        self.assertEqual(result.credits_reserved, Decimal("40.0"))
+        self.assertEqual(len(client.read_calls), 2)
+
+        for status, outcome in (
+            ("Running", routing_jobs.STARTED),
+            ("Done", routing_jobs.ENDED),
+        ):
+            with self.subTest(status=status):
+                result, client, _, _ = self.start(
+                    synthetic(504, "Gateway Timeout"), [board_read(status)]
+                )
+                self.assertEqual(result.outcome, outcome)
+                self.assertTrue(result.submitted)
+                self.assertEqual(len(client.read_calls), 1)
+
+    def test_definitive_refusal_reads_no_board(self):
+        # AC-2.2, AC-2.5, AC-2.6, AC-2.8, AC-2.11: a definitive answer maps
+        # through classify_confirm and reads no board.
+        cases = (
+            (refused(400, INSUFFICIENT_BODY), routing_jobs.INSUFFICIENT_CREDITS),
+            (
+                refused(
+                    400,
+                    '{"errorCode": "Board.Errors.InvalidRunBudget", "errorMessage":'
+                    ' "Choose between 5 and 5,000 credits for this run."}',
+                ),
+                routing_jobs.INVALID_BUDGET,
+            ),
+            (
+                refused(
+                    409,
+                    '{"errorCode": "Common.Errors.ConcurrencyConflict",'
+                    ' "errorMessage": "Your balance changed. Try again."}',
+                ),
+                routing_jobs.BALANCE_CHANGED,
+            ),
+            (
+                refused(
+                    409,
+                    '{"errorCode": "Board.Errors.BoardCantBeConfirmed",'
+                    ' "errorMessage": "The board cannot be confirmed."}',
+                ),
+                routing_jobs.ALREADY_STARTED,
+            ),
+            (refused(401, ""), routing_jobs.REFUSED),
+            (
+                refused(
+                    400,
+                    '{"errorCode": "Board.Errors.BudgetRequired",'
+                    ' "errorMessage": "Send a budget."}',
+                ),
+                routing_jobs.REFUSED,
+            ),
+        )
+        for confirm, outcome in cases:
+            with self.subTest(outcome=outcome, status=confirm.status):
+                result, client, clock, progress = self.start(
+                    confirm, [board_read("Running")]
+                )
+                self.assertEqual(result.outcome, outcome)
+                self.assertEqual(client.read_calls, [])
+                self.assertEqual(clock.sleeps, [])
+                self.assertEqual(len(progress), 1)
+        already, _, _, _ = self.start(cases[3][0], [board_read("Running")])
+        self.assertTrue(already.submitted)
+        self.assertTrue(already.accepted)
+        for confirm, _ in cases[:3] + cases[4:]:
+            with self.subTest(code=confirm.error_code):
+                result, _, _, _ = self.start(confirm, [board_read("Running")])
+                self.assertFalse(result.submitted)
+                self.assertFalse(result.accepted)
+
+    def test_message_never_holds_code(self):
+        # AC-2.11: the message is the server's errorMessage only, "" when the
+        # body has none; never a status, a code or a raw body.
+        result, _, _, _ = self.start(refused(401, ""), [board_read("Running")])
+        self.assertEqual(result.message, "")
+        result, _, _, _ = self.start(
+            refused(403, "<html><body>Forbidden</body></html>"),
+            [board_read("Running")],
+        )
+        self.assertEqual(result.message, "")
+        result, _, _, _ = self.start(
+            refused(
+                400,
+                '{"errorCode": "Board.Errors.TimeoutNotSupported",'
+                ' "errorMessage": "Runs take a credit budget."}',
+            ),
+            [board_read("Running")],
+        )
+        self.assertEqual(result.message, "Runs take a credit budget.")
+        self.assertNotIn("Board.Errors", result.message)
+        self.assertNotIn("400", result.message)
+
+    def test_terms_sentence_sets_terms_pending(self):
+        # AC-2.2, AC-2.3, AC-4.1, AC-4.2: the refusal keeps the server's
+        # message and figures, and the Terms sentence flags the account.
+        result, _, _, _ = self.start(
+            refused(400, INSUFFICIENT_BODY), [board_read("Running")]
+        )
+        self.assertEqual(result.outcome, routing_jobs.INSUFFICIENT_CREDITS)
+        self.assertTrue(result.terms_pending)
+        self.assertEqual(result.credits_needed, Decimal("45.0"))
+        self.assertEqual(result.balance_in_credits, Decimal("0.0"))
+        self.assertEqual(
+            result.message,
+            "This run needs 45 credits; your balance is 0 credits. Open the DeepPCB"
+            " web app and accept the Terms of Service to receive your welcome"
+            " credits.",
+        )
+        plain = INSUFFICIENT_BODY.replace(
+            " Open the DeepPCB web app and accept the Terms of Service to receive"
+            " your welcome credits.",
+            "",
+        )
+        result, _, _, _ = self.start(refused(400, plain), [board_read("Running")])
+        self.assertEqual(result.outcome, routing_jobs.INSUFFICIENT_CREDITS)
+        self.assertFalse(result.terms_pending)
+
+    def test_on_progress_called_each_read(self):
+        # D-10, R-8: the dialog hears from every read, so it updates every
+        # second; the first text is the submit text, and the gauge only grows.
+        result, client, _, progress = self.start(
+            accepted(),
+            [
+                board_read("Starting"),
+                board_read("Starting"),
+                board_read("Starting"),
+                board_read("Running"),
+            ],
+        )
+        self.assertEqual(result.outcome, routing_jobs.STARTED)
+        self.assertEqual(progress[0], (25, "Submitting your Routing job…"))
+        # An accepted confirm switches to the wait text before the first
+        # read, as v1.3.0 did, so a slow read never shows the submit text.
+        self.assertEqual(progress[1], (60, "Waiting for run to start…"))
+        # 1 submit, 1 wait text, 1 per read, then 100 once the run started.
+        self.assertEqual(len(progress), 2 + len(client.read_calls) + 1)
+        percents = [percent for percent, _ in progress]
+        self.assertEqual(percents, sorted(percents))
+
+        result, client, _, progress = self.start(
+            synthetic(504, "Gateway Timeout"), [board_read("Pending")]
+        )
+        self.assertEqual(len(progress), 1 + len(client.read_calls))
+
+    def test_reads_use_short_timeout_without_retry(self):
+        # R-8, F-6: the read-back and every wait read give up after 10 s on
+        # the session that never replays.
+        _, client, _, _ = self.start(
+            synthetic(503, "Connection failed: reset"),
+            [board_read("Starting"), failed_read(), board_read("Running")],
+        )
+        self.assertEqual(len(client.read_calls), 3)
+        for kwargs in client.read_calls:
+            self.assertEqual(kwargs, {"timeout": 10, "retry": False})
+
+
+class ClassifyConfirmTest(unittest.TestCase):
+    def test_codes(self):
+        # AC-2.2, AC-2.5, AC-2.6, AC-2.8, AC-2.11: the status and the code
+        # together pick the outcome; anything else is a plain refusal.
+        def answer(status, code):
+            body = json.dumps({"errorCode": code, "errorMessage": "x"})
+            return refused(status, body)
+
+        cases = (
+            (
+                400,
+                "Board.Errors.InsufficientBalance",
+                routing_jobs.INSUFFICIENT_CREDITS,
+            ),
+            (400, "Board.Errors.InvalidRunBudget", routing_jobs.INVALID_BUDGET),
+            (409, "Common.Errors.ConcurrencyConflict", routing_jobs.BALANCE_CHANGED),
+            (409, "Board.Errors.BoardCantBeConfirmed", routing_jobs.ALREADY_STARTED),
+            (409, "Board.Errors.InsufficientBalance", routing_jobs.REFUSED),
+            (400, "Common.Errors.ConcurrencyConflict", routing_jobs.REFUSED),
+            (400, "Board.Errors.MinutesNotAllowed", routing_jobs.REFUSED),
+            (404, "Board.Errors.BoardNotFound", routing_jobs.REFUSED),
+        )
+        for status, code, outcome in cases:
+            with self.subTest(status=status, code=code):
+                self.assertEqual(
+                    routing_jobs.classify_confirm(answer(status, code)), outcome
+                )
+        self.assertEqual(
+            routing_jobs.classify_confirm(refused(401, "")), routing_jobs.REFUSED
+        )
+
+
+class IsUncertainTest(unittest.TestCase):
+    def test_statuses(self):
+        # AC-2.9: a timeout, a TLS or network failure, a server error or no
+        # status leaves the start unknown; a 4xx answer is definitive.
+        for status in (408, 495, 500, 502, 503, 504, None):
+            with self.subTest(status=status):
+                self.assertTrue(routing_jobs.is_uncertain(status))
+        for status in (400, 401, 404, 409):
+            with self.subTest(status=status):
+                self.assertFalse(routing_jobs.is_uncertain(status))
+
+
+if __name__ == "__main__":
+    unittest.main()

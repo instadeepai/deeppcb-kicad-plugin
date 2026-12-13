@@ -124,19 +124,17 @@ class DeepPCBClient:
     def submit_board(
         self, board_id: str, credits: Optional[int], job_type: str
     ) -> BoardSubmitResponse:
-        """Confirm a run with a budget in whole credits, or none for a free run."""
+        """Confirm a run with a budget in whole credits, or none for a free run.
+
+        Never raises: the parsing lives in BoardSubmitResponse.from_result.
+        """
         result = http_helpers.submit_board(
             board_id=board_id,
             body=ConfirmRunRequest(job_type=job_type, credits=credits).to_json(),
             swagger_url=self._base_url,
             api_key=self._api_key,
         )
-        return BoardSubmitResponse(
-            status=result["status"],
-            success=result.get("success", False),
-            error=result.get("error")
-            or (result["response"] if not result.get("success") else None),
-        )
+        return BoardSubmitResponse.from_result(result)
 
     def create_board(self, request: CreateBoardRequest) -> BoardCreateResponse:
         result = http_helpers.create_board(

@@ -334,5 +334,166 @@ class RunEstimateResponseTest(unittest.TestCase):
                 self.assertIsNone(response.error_code)
 
 
+def confirm_result(status: int, text: str) -> dict:
+    """A confirm answer as http_helpers.make_request returns it."""
+    result = {"status": status, "success": 200 <= status < 300, "response": text}
+    if not result["success"]:
+        body = contracts.parse_json(text) if text else None
+        body = body if isinstance(body, dict) else None
+        result["error_code"] = body.get("errorCode") if body else None
+        result["error_message"] = body.get("errorMessage") if body else None
+        result["error_body"] = body
+        if body and "errorMessage" in body:
+            result["response"] = body["errorMessage"]
+    return result
+
+
+class BoardSubmitResponseTest(unittest.TestCase):
+    def test_insufficient_balance_body(self):
+        # AC-2.2, AC-4.2: the spec's 400 body keeps the server's message and
+        # the figures anakin puts beside errorCode, as Decimal.
+        text = (
+            '{"statusCode": 400, "status": "failure",'
+            ' "errorCode": "Board.Errors.InsufficientBalance",'
+            ' "errorMessage": "This run needs 45 credits; your balance is 0 credits.'
+            " Open the DeepPCB web app and accept the Terms of Service to receive"
+            ' your welcome credits.", "creditsNeeded": 45.0, "balanceInCredits": 0.0}'
+        )
+        response = contracts.BoardSubmitResponse.from_result(confirm_result(400, text))
+        self.assertFalse(response.success)
+        self.assertEqual(response.status, 400)
+        self.assertEqual(response.error_code, "Board.Errors.InsufficientBalance")
+        self.assertEqual(response.message, json.loads(text)["errorMessage"])
+        self.assertEqual(response.credits_needed, Decimal("45.0"))
+        self.assertEqual(response.balance_in_credits, Decimal("0.0"))
+        self.assertIsInstance(response.credits_needed, Decimal)
+        self.assertIsNone(response.credits_reserved)
+
+    def test_accepted_body_credits_reserved(self):
+        # AC-2.10: the 200 body's run.creditsReserved, exact.
+        response = contracts.BoardSubmitResponse.from_result(
+            confirm_result(
+                200,
+                '{"routingAnomalies": [], "placementAnomalies": [],'
+                ' "run": {"creditsReserved": 45.0}}',
+            )
+        )
+        self.assertTrue(response.success)
+        self.assertEqual(response.credits_reserved, Decimal("45.0"))
+        self.assertIsInstance(response.credits_reserved, Decimal)
+        self.assertEqual(response.message, "")
+        self.assertIsNone(response.error_code)
+
+    def test_free_run_reserved_none(self):
+        # AC-2.10, FR-2: a free run's 200 body carries run null. A 200 body
+        # that is not the expected JSON still means the server took the
+        # confirm, and never raises.
+        for text in (
+            '{"routingAnomalies": [], "placementAnomalies": [], "run": null}',
+            "{}",
+            "",
+            "not json",
+            '{"run": {"creditsReserved": "abc"}}',
+        ):
+            with self.subTest(text=text):
+                response = contracts.BoardSubmitResponse.from_result(
+                    confirm_result(200, text)
+                )
+                self.assertTrue(response.success)
+                self.assertIsNone(response.credits_reserved)
+
+    def test_conflict_codes(self):
+        # AC-2.6, AC-2.8, AC-2.11: 409 answers keep their code for the start
+        # to classify; a body with no errorMessage gives "", never the body.
+        conflict = contracts.BoardSubmitResponse.from_result(
+            confirm_result(
+                409,
+                '{"errorCode": "Common.Errors.ConcurrencyConflict",'
+                ' "errorMessage": "Your balance changed. Try again."}',
+            )
+        )
+        self.assertEqual(conflict.status, 409)
+        self.assertEqual(conflict.error_code, "Common.Errors.ConcurrencyConflict")
+        self.assertEqual(conflict.message, "Your balance changed. Try again.")
+        self.assertIsNone(conflict.credits_needed)
+
+        taken = contracts.BoardSubmitResponse.from_result(
+            confirm_result(409, '{"errorCode": "Board.Errors.BoardCantBeConfirmed"}')
+        )
+        self.assertEqual(taken.error_code, "Board.Errors.BoardCantBeConfirmed")
+        self.assertEqual(taken.message, "")
+
+        for result in (
+            confirm_result(401, ""),
+            {"status": 408, "success": False, "response": "Request timed out."},
+        ):
+            with self.subTest(status=result["status"]):
+                response = contracts.BoardSubmitResponse.from_result(result)
+                self.assertFalse(response.success)
+                self.assertIsNone(response.error_code)
+                self.assertEqual(response.message, "")
+
+
+class WorkflowTest(unittest.TestCase):
+    def test_credits_reserved_decimal(self):
+        # AC-2.10, FR-6: the entry's reserved credits stay exact; an entry
+        # with no number reads None.
+        board = board_from_text(
+            '{"boardStatus": "Starting", "workflow": {"jobType": "Routing",'
+            ' "creditsReserved": 44.996, "revisions": []}, "workflows": []}'
+        )
+        self.assertEqual(board.workflow.credits_reserved, Decimal("44.996"))
+        self.assertIsInstance(board.workflow.credits_reserved, Decimal)
+        empty = contracts.Workflow.from_dict({"jobType": "Routing"})
+        self.assertIsNone(empty.credits_reserved)
+
+
+class BoardPredicatesTest(unittest.TestCase):
+    def test_statuses(self):
+        # FR-7, AC-2.10, AC-3.10: each server status answers one predicate;
+        # StopRequested answers none.
+        expected = {
+            "Pending": "is_pre_run",
+            "Starting": "is_starting",
+            "Running": "is_running",
+            "ReceivingRevisions": "is_running",
+            "Stopped": "is_finished",
+            "StopFailed": "is_finished",
+            "Failed": "is_finished",
+            "Done": "is_finished",
+            "StopRequested": None,
+        }
+        predicates = ("is_pre_run", "is_starting", "is_running", "is_finished")
+        for status, true_one in expected.items():
+            board = board_from_text(json.dumps({"boardStatus": status}))
+            for name in predicates:
+                with self.subTest(status=status, predicate=name):
+                    self.assertEqual(getattr(board, name)(), name == true_one)
+
+
+class StatusTuplesTest(unittest.TestCase):
+    def test_vocabulary(self):
+        # FR-7: no "Created" (the server never sends it), StopFailed is a
+        # finished state, Starting is its own tuple, and ACTIVE_STATES keeps
+        # its members so auto-render is unchanged.
+        self.assertIn("StopFailed", contracts.TERMINAL_STATES)
+        for states in (
+            contracts.PRE_RUN_STATES,
+            contracts.STARTING_STATES,
+            contracts.RUNNING_STATES,
+            contracts.ACTIVE_STATES,
+            contracts.TERMINAL_STATES,
+        ):
+            self.assertNotIn("Created", states)
+        self.assertEqual(contracts.PRE_RUN_STATES, ("Pending",))
+        self.assertIn("Starting", contracts.STARTING_STATES)
+        self.assertEqual(
+            set(contracts.RUNNING_STATES), {"Running", "ReceivingRevisions"}
+        )
+        self.assertEqual(
+            set(contracts.ACTIVE_STATES), {"Running", "ReceivingRevisions", "Starting"}
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -47,6 +47,8 @@ FIELD = "FIELD"
 BOARD_NOT_FOUND = "Board.Errors.BoardNotFound"
 PENDING = "Pending"
 
+CENT = Decimal("0.01")
+
 # The web app's accepted input: whole digits, or groups of 3 after commas,
 # then an optional fraction. "-5", "+5" and "1e3" are not numbers.
 _BUDGET_PATTERN = re.compile(r"(\d+|\d{1,3}(,\d{3})+)(\.\d+)?", re.ASCII)
@@ -80,6 +82,40 @@ def budget_numbers(board: Any, estimate: Any) -> Optional[BudgetNumbers]:
         balance=estimate.balance_in_credits,
         is_free=estimate.is_free,
     )
+
+
+def _to_decimal(value: Any) -> Decimal:
+    """A credit amount as a Decimal; a float goes through its shortest repr."""
+    return Decimal(repr(value) if isinstance(value, float) else value)
+
+
+def floor_to_cent(value: Any) -> Decimal:
+    """Round down to the cent on the exact value (FR-6): 44.996 gives 44.99.
+
+    This module's own copy of formats.floor_to_cent, since pure modules
+    cannot share code.
+    """
+    return _to_decimal(value).quantize(CENT, rounding=ROUND_FLOOR)
+
+
+def shortfall(budget: Any, balance: Any) -> Optional[Decimal]:
+    """The budget minus the balance rounded down to the cent (AC-2.1, AC-2.2).
+
+    None when the balance covers the budget, or either is unknown.
+    """
+    if budget is None or balance is None:
+        return None
+    short = _to_decimal(budget) - floor_to_cent(balance)
+    return short if short > 0 else None
+
+
+def lower_budget_to(balance: Any, minimum: Any) -> Optional[int]:
+    """The balance rounded down to whole credits, when it is at least the
+    board's minimum (AC-2.4); None otherwise, or when either is unknown."""
+    if balance is None or minimum is None:
+        return None
+    whole = _to_decimal(balance).to_integral_value(rounding=ROUND_FLOOR)
+    return int(whole) if whole >= _to_decimal(minimum) else None
 
 
 def default_budget(numbers: BudgetNumbers) -> int:
@@ -387,6 +423,8 @@ class BudgetView:
     # AC-1.8: the estimate failure line, and Retry beside it.
     failure_line: bool
     retry: bool
+    # AC-2.1: "Short by {N credits}" and the Buy credits link.
+    short_by: bool = False
 
 
 def budget_view(
@@ -395,14 +433,17 @@ def budget_view(
     *,
     failure: Optional[str] = None,
     error: Optional[str] = None,
+    shortfall: Optional[Decimal] = None,
 ) -> BudgetView:
     """The rows the block shows in `mode` (block_mode).
 
     `failure` is the EstimateView's failure: its line, and Retry for FAILED,
     show in every mode but INELIGIBLE (AC-1.8), under the rows of a held
     mode. `error` is the check's validate_budget code, shown only under a
-    field. Both are keyword-only, so an argument added later cannot land in
-    either by position.
+    field. `shortfall` (the module's shortfall) shows Short by only under a
+    field (AC-2.1): INELIGIBLE hides it (AC-1.13), and FREE and TOO_LARGE
+    have no field to fall short. All three are keyword-only, so an argument
+    added later cannot land in one by position.
     """
     held = mode in (FREE, TOO_LARGE, FIELD)
     failure_line = failure is not None and mode != INELIGIBLE
@@ -419,6 +460,7 @@ def budget_view(
         upload_again=mode in (INELIGIBLE, TOO_LARGE),
         failure_line=failure_line,
         retry=failure_line and shows_retry(failure),
+        short_by=field and shortfall is not None,
     )
 
 

@@ -1,0 +1,74 @@
+{
+  "_source": "Synthetic (AC-2.10 Pending again, accepted at plan approval 2026-12-11): a Pending board read whose newest entry is a run the server gave up on before it started. Status Failed, reasonCode BOARD_START_FAILED_BY_EXPIRED_TTL (anakin CheckBoardHasStartedCommand), creditsReserved 45.0 and creditsSpent 0.0, as anakin BoardWorkflowDto writes them on APC-2681. The base read is built from anakin BoardWithRevisionsDto, not recorded on eqx (DEV-21); ids and names scrubbed.",
+  "userId": "scrubbed-user-id",
+  "boardId": "00000000-0000-0000-0000-000000000000",
+  "boardPId": "scrubbed-board-pid",
+  "name": "scrubbed-board-name",
+  "inputType": "Kicad",
+  "type": "Routing",
+  "createdOn": "2026-12-13T09:41:07.1234567+00:00",
+  "layers": 4,
+  "pins": 412,
+  "ratsNest": 183,
+  "totalAirWires": 183,
+  "totalComponents": 96,
+  "isFree": false,
+  "confirmed": false,
+  "boardStatus": "Pending",
+  "requiresCredits": true,
+  "awaitsSystemResumeUntil": null,
+  "routingEligibility": {
+    "isValid": true,
+    "reason": null
+  },
+  "placementEligibility": {
+    "isValid": true,
+    "reason": null
+  },
+  "estimate": {
+    "minimumCredits": 27.0,
+    "recommendedBoardCredits": 45.0
+  },
+  "capCredits": 5000.0,
+  "workflow": {
+    "id": "00000000-0000-0000-0000-000000000001",
+    "jobType": "Routing",
+    "status": "Failed",
+    "reasonCode": "BOARD_START_FAILED_BY_EXPIRED_TTL",
+    "createdOn": "2026-12-13T09:45:12.4567891+00:00",
+    "startedOn": null,
+    "completedOn": "2026-12-13T09:50:17.0012345+00:00",
+    "endsOn": null,
+    "creditsReserved": 45.0,
+    "creditsSpent": 0.0,
+    "continuesWorkflowId": null,
+    "revisions": [
+      {
+        "revisionNumber": 0,
+        "isConvergenceRevision": false
+      }
+    ]
+  },
+  "workflows": [
+    {
+      "id": "00000000-0000-0000-0000-000000000001",
+      "jobType": "Routing",
+      "status": "Failed",
+      "reasonCode": "BOARD_START_FAILED_BY_EXPIRED_TTL",
+      "createdOn": "2026-12-13T09:45:12.4567891+00:00",
+      "startedOn": null,
+      "completedOn": "2026-12-13T09:50:17.0012345+00:00",
+      "endsOn": null,
+      "creditsReserved": 45.0,
+      "creditsSpent": 0.0,
+      "continuesWorkflowId": null,
+      "revisions": [
+        {
+          "revisionNumber": 0,
+          "isConvergenceRevision": false
+        }
+      ]
+    }
+  ],
+  "warnings": []
+}

@@ -27,7 +27,7 @@ import wx.adv
 import os
 from typing import Optional
 
-from ..config import BOARDS_URL, APP_VERSION
+from ..config import BOARDS_URL, APP_VERSION, CREDITS_URL
 from ..custom_widgets import RoundedPanel
 from ..utils import (
     load_and_render_board,
@@ -46,7 +46,10 @@ from ..helpers.contracts import (
 )
 from ..helpers.solution_sync import ACTIVE_POLL_INTERVAL_SECONDS, SolutionSync
 from ..dialogs.api_key_dialog import ApiKeyDialog, load_api_key_from_config
-from ..dialogs.not_enough_credits_dialog import NotEnoughCreditsDialog
+from ..dialogs.not_enough_credits_dialog import (
+    ID_LOWER_BUDGET,
+    NotEnoughCreditsDialog,
+)
 from ..dialogs.rating_dialog import BoardRatingDialog
 from .dockable_panel import KiCadDockablePanel, get_icon_path, is_dark_theme
 
@@ -56,6 +59,22 @@ BUDGET_TEXT_WRAP = 340
 # An owed estimate read waits this long after the result it was owed behind
 # applies, so Start Routing stays clickable between reads (DEV-12).
 OWED_ESTIMATE_DELAY_MS = ACTIVE_POLL_INTERVAL_SECONDS * 1000
+
+# v1.3.0's progress dialog title, also the caption of the start outcomes
+# that are not refusals (DEV-22).
+START_DIALOG_TITLE = "Starting Routing"
+
+# Caption and icon of each start outcome that shows a message box (DEV-22).
+# STARTED, ENDED and ALREADY_STARTED show none (AC-2.8, AC-2.10), and
+# INSUFFICIENT_CREDITS shows NotEnoughCreditsDialog (AC-2.2).
+START_OUTCOME_DIALOGS = {
+    routing_jobs.NOT_STARTED: (formats.START_REFUSED_TITLE, wx.ICON_WARNING),
+    routing_jobs.INVALID_BUDGET: (formats.START_REFUSED_TITLE, wx.ICON_WARNING),
+    routing_jobs.BALANCE_CHANGED: (formats.START_REFUSED_TITLE, wx.ICON_WARNING),
+    routing_jobs.REFUSED: (formats.START_REFUSED_TITLE, wx.ICON_ERROR),
+    routing_jobs.UNCONFIRMED: (START_DIALOG_TITLE, wx.ICON_WARNING),
+    routing_jobs.STILL_STARTING: (START_DIALOG_TITLE, wx.ICON_INFORMATION),
+}
 
 
 class BoardStatusPanel(KiCadDockablePanel):
@@ -109,7 +128,7 @@ class BoardStatusPanel(KiCadDockablePanel):
             project_name,
             project_directory,
             on_status=self._on_tick_read,
-            on_render=self._render_revision,
+            on_render=self._on_sync_render,
             on_solution_available=self._offer_solution,
             ui_sink=wx.CallAfter,
             is_cancelled=lambda: self._is_closing,
@@ -123,6 +142,12 @@ class BoardStatusPanel(KiCadDockablePanel):
         # The owed estimate read's wx.CallLater (DEV-12), stopped on close and
         # on a key change (R-9).
         self._owed_estimate_timer = None
+        # Set from the Start click until _on_start_done: board reads and
+        # background renders wait, and Start stays off (AC-1.11, R-8).
+        self._start_in_progress = False
+        # The newest background render that arrived during a start, as
+        # (revision, download result); _on_start_done renders it.
+        self._held_render = None
 
         super().__init__(parent)
 
@@ -358,6 +383,19 @@ class BoardStatusPanel(KiCadDockablePanel):
         field_notes = wx.BoxSizer(wx.VERTICAL)
         self.budget_error_label = wx.StaticText(parent, label="")
         field_notes.Add(self.budget_error_label, 0, wx.LEFT | wx.RIGHT | wx.TOP, 5)
+        # AC-2.1: a budget above the balance. Advice only: Start stays
+        # enabled (D-5). Never beside the AC-1.4 message: a failing budget
+        # has no shortfall.
+        short_by_row = wx.BoxSizer(wx.HORIZONTAL)
+        self.short_by_label = wx.StaticText(parent, label="")
+        self.buy_credits_link = wx.adv.HyperlinkCtrl(
+            parent, wx.ID_ANY, "Buy credits", CREDITS_URL
+        )
+        for window in (self.short_by_label, self.buy_credits_link):
+            short_by_row.Add(
+                window, 0, wx.LEFT | wx.RIGHT | wx.TOP | wx.ALIGN_CENTER_VERTICAL, 5
+            )
+        field_notes.Add(short_by_row, 0)
         self.cap_note_label = self._secondary_text(parent, "")
         field_notes.Add(self.cap_note_label, 0, wx.LEFT | wx.RIGHT | wx.TOP, 5)
         self.budget_hint_label = self._secondary_text(parent, formats.BUDGET_HINT_TEXT)
@@ -416,6 +454,7 @@ class BoardStatusPanel(KiCadDockablePanel):
             ((self.balance_label, self.balance_value), "balance"),
             ((self.budget_label, self.budget_input, self.budget_hint_label), "field"),
             ((self.budget_error_label,), "error"),
+            ((self.short_by_label, self.buy_credits_link), "short_by"),
             ((self.cap_note_label,), "cap_note"),
             ((self.admin_run_label,), "admin_line"),
             ((self.too_large_label,), "too_large_line"),
@@ -596,8 +635,13 @@ class BoardStatusPanel(KiCadDockablePanel):
         report_errors is set only for user-initiated refreshes: a modal from a
         background tick would reappear every few seconds. A Pending answer
         also reads the run estimate unless read_estimate is False (FR-1).
+
+        Returns at once while a start runs: SolutionSync keeps posting its
+        answers, which can run inside the progress dialog's Update, and the
+        card must not change under the dialog. _on_start_done reads the
+        board once the outcome dialog closes.
         """
-        if self._is_gone():
+        if self._is_gone() or self._start_in_progress:
             return
 
         try:
@@ -760,6 +804,7 @@ class BoardStatusPanel(KiCadDockablePanel):
             self.pending_solution_label.IsShown(),
             tuple(window.IsShown() for window in self._budget_widgets()),
             self.budget_error_label.GetLabel(),
+            self.short_by_label.GetLabel(),
             self.estimate_failure_label.GetLabel(),
             self.too_large_label.GetLabel(),
             self.ineligible_label.GetLabel(),
@@ -936,15 +981,19 @@ class BoardStatusPanel(KiCadDockablePanel):
             view,
             self._budget_field,
             self.budget_input.GetValue(),
-            False,
+            self._start_in_progress,
             mode,
         )
         if check.write is not None and check.write != self.budget_input.GetValue():
             # Never SetValue: it fires EVT_TEXT, and this text would count
             # as typed.
             self.budget_input.ChangeValue(check.write)
+        # The budget Start would send, against the balance (AC-2.1).
+        shortfall = run_budget.shortfall(
+            check.credits, numbers.balance if numbers is not None else None
+        )
         shown = run_budget.budget_view(
-            mode, numbers, failure=view.failure, error=check.error
+            mode, numbers, failure=view.failure, error=check.error, shortfall=shortfall
         )
 
         # Texts first, for every row that has data; the flags decide which
@@ -969,6 +1018,10 @@ class BoardStatusPanel(KiCadDockablePanel):
                 check.error, numbers.minimum, numbers.cap
             )
         self._set_text(self.budget_error_label, error_text, wrap=True)
+        self._set_text(
+            self.short_by_label,
+            formats.short_by_text(shortfall) if shortfall is not None else "",
+        )
         reason = board.routing_eligibility.reason if board is not None else None
         # The server's text: an "&" in it is a character, not a mnemonic.
         self._set_text(self.ineligible_label, reason or "", wrap=True, literal=True)
@@ -1008,6 +1061,8 @@ class BoardStatusPanel(KiCadDockablePanel):
             label.Wrap(BUDGET_TEXT_WRAP)
 
     def on_start_routing(self, event):
+        if self._start_in_progress:
+            return
         if not self.deeppcb_board:
             wx.MessageBox(
                 "Board state unknown — wait for the next refresh and retry.",
@@ -1021,69 +1076,117 @@ class BoardStatusPanel(KiCadDockablePanel):
         check = self._refresh_budget_block()
         if not check.start:
             return
+        client = self.client
+        board_id = self.board_id
+        job_type = self.job_type
         credits = check.credits
 
+        # v1.3.0's app-modal dialog (D-10). The request and the wait run on a
+        # worker that updates it through wx.CallAfter, so KiCad keeps
+        # painting (challenge I-7).
         progress = wx.ProgressDialog(
-            "Starting Routing",
-            routing_jobs.submitting_text(self.job_type),
+            START_DIALOG_TITLE,
+            routing_jobs.submitting_text(job_type),
             maximum=100,
             parent=self._frame,
             style=wx.PD_APP_MODAL | wx.PD_AUTO_HIDE | wx.PD_SMOOTH,
         )
-        self.start_routing_btn.Enable(False)
-        try:
-            result = routing_jobs.start_routing_job(
-                self.client,
-                self.board_id,
-                credits,
-                self.job_type,
-                on_progress=progress.Update,
-            )
-        except Exception as e:
-            self._destroy_quietly(progress)
-            wx.MessageBox(
-                f"Error starting routing: {e}", "Error", wx.OK | wx.ICON_ERROR
-            )
-            self._refresh_budget_block()
-            return
+        self._start_in_progress = True
+        self._refresh_budget_block()
 
-        self._destroy_quietly(progress)
-        if result.submitted:
-            self._sync.bump_window()
-        self._report_routing_result(result)
-        if result.submitted:
-            # Off until the read shows the run: a result applied while the
-            # dialogs ran may have refreshed the block.
-            self.start_routing_btn.Enable(False)
-            self._request_board_read()
-        else:
-            self._refresh_budget_block()
+        def on_progress(percent: int, message: str) -> None:
+            wx.CallAfter(self._on_start_progress, progress, percent, message)
 
-    def _report_routing_result(self, result) -> None:
-        if result.outcome == routing_jobs.STARTED:
-            return
-        if result.outcome == routing_jobs.INSUFFICIENT_CREDITS:
-            credits_dialog = NotEnoughCreditsDialog(self._frame)
-            credits_dialog.ShowModal()
-            credits_dialog.Destroy()
-            return
-        if result.outcome == routing_jobs.NOT_RUNNING_YET:
-            wx.MessageBox(
-                f"Submitted, but the run hasn't reached Running yet: "
-                f"{result.message}. Status will update as it progresses.",
-                "Warning",
-                wx.OK | wx.ICON_WARNING,
-            )
-            return
-        titles = {
-            routing_jobs.SUBMIT_FAILED: "Failed to submit job",
-        }
-        wx.MessageBox(
-            f"{titles.get(result.outcome, 'Could not start routing')}: "
-            f"{result.message} (status {result.status}).",
-            "Error",
-            wx.OK | wx.ICON_ERROR,
+        self._run_on_worker(
+            "start",
+            lambda: routing_jobs.start_routing_job(
+                client, board_id, credits, job_type, on_progress=on_progress
+            ),
+            # A crash in the worker leaves the start unknown (AC-2.9).
+            lambda error: routing_jobs.RoutingJobResult(
+                outcome=routing_jobs.UNCONFIRMED
+            ),
+            self._on_start_done,
+            progress,
         )
+
+    def _on_start_progress(self, progress, percent: int, message: str) -> None:
+        """One read's update. wx.CallAfter keeps order, so every update lands
+        before _on_start_done destroys the dialog."""
+        if self._is_gone():
+            return
+        progress.Update(percent, message)
+
+    def _on_start_done(self, progress, result) -> None:
+        """The start's outcome, posted from the worker's finally."""
+        # The dialog belongs to the frame, so it goes even when the panel did.
+        self._destroy_quietly(progress)
+        if self._is_gone():
+            return
+        try:
+            if result.submitted:
+                self._sync.bump_window()
+            if result.accepted:
+                # A start the engine refused inside the wait brings back the
+                # default too (AC-1.10).
+                self._budget_field.on_run_attempt()
+            self._report_start_result(result)
+        finally:
+            self._start_in_progress = False
+            held, self._held_render = self._held_render, None
+            if held is not None:
+                self._render_revision(*held)
+            self._refresh_budget_block()
+            if result.submitted:
+                # Off until the read shows the run.
+                self.start_routing_btn.Enable(False)
+            # One read: its Pending answer reads the estimate again after a
+            # refusal (AC-2.5, AC-2.6, EC-1), and it follows a run that
+            # started (AC-2.8, AC-2.10).
+            self._request_board_read()
+
+    def _report_start_result(self, result) -> None:
+        """The outcome dialog (AC-2.2 to AC-2.11). No dialog prints a status
+        or an error code."""
+        outcome = result.outcome
+        if outcome == routing_jobs.INSUFFICIENT_CREDITS:
+            self._offer_credits(result)
+            return
+        if outcome not in START_OUTCOME_DIALOGS:
+            # STARTED, ENDED, ALREADY_STARTED: the card follows the board.
+            return
+        caption, icon = START_OUTCOME_DIALOGS[outcome]
+        # Fixed copy where the spec writes one, else the server's message.
+        text = (
+            formats.start_outcome_text(outcome, result.credits_reserved)
+            or result.message
+            or formats.START_REFUSED_TITLE
+        )
+        wx.MessageBox(text, caption, wx.OK | icon)
+
+    def _offer_credits(self, result) -> None:
+        """Not enough credits for this run (AC-2.2 to AC-2.4, AC-4.1)."""
+        short = run_budget.shortfall(result.credits_needed, result.balance_in_credits)
+        board = self.deeppcb_board
+        minimum = (
+            board.estimate.minimum_credits
+            if board is not None and board.estimate is not None
+            else None
+        )
+        lower_to = run_budget.lower_budget_to(result.balance_in_credits, minimum)
+        dialog = NotEnoughCreditsDialog(
+            self._frame,
+            formats.short_by_text(short) if short is not None else None,
+            result.message,
+            lower_to,
+            result.terms_pending,
+        )
+        choice = dialog.ShowModal()
+        dialog.Destroy()
+        if choice == ID_LOWER_BUDGET and lower_to is not None:
+            # Sets the field and starts nothing; it counts as typed (AC-2.4).
+            self._budget_field.set_lowered(lower_to)
+            self._refresh_budget_block()
 
     @staticmethod
     def _destroy_quietly(dialog) -> None:
@@ -1175,6 +1278,20 @@ class BoardStatusPanel(KiCadDockablePanel):
         # misses if the list went stale; the number alone still renders.
         revision = self.deeppcb_board.get_revision(number) or Revision(number)
         self._render_revision(revision, report_errors=True)
+
+    def _on_sync_render(self, revision, download_result) -> None:
+        """SolutionSync's render callback.
+
+        During a start the newest one waits for _on_start_done: a render
+        under the progress dialog could open load_and_render_board's own
+        error modal.
+        """
+        if self._is_gone():
+            return
+        if self._start_in_progress:
+            self._held_render = (revision, download_result)
+            return
+        self._render_revision(revision, download_result)
 
     def _render_revision(
         self, revision, download_result=None, report_errors=False

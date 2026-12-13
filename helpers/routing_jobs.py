@@ -12,24 +12,86 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Starting a routing job: submit the budget, wait for the run.
+"""Starting a routing job: send the confirm once, then wait for the run to
+leave Starting (AC-2.2 to AC-2.11, D-10, F-6).
 
-No wx here, so this can move off the UI thread without touching the sequence.
+Standard library only, with no wx and no package-relative import, so the
+tests load it by path and drive it with a fake client and a fake clock.
+Boards and confirm answers arrive duck-typed (contracts.DeepPCBBoard,
+contracts.BoardSubmitResponse), and the panel composes the modules.
 """
 
+import time
 from dataclasses import dataclass
-from typing import Callable, Optional
+from decimal import Decimal
+from typing import Any, Callable, Optional
 
-from .client import DeepPCBClient
+# Start outcomes. The run started (Running or ReceivingRevisions).
+STARTED = "STARTED"
+# The wait ended on a finished status (Failed, Stopped, StopFailed, Done...).
+ENDED = "ENDED"
+# The board turned Pending again: the run never started (AC-2.10).
+NOT_STARTED = "NOT_STARTED"
+# Still Starting after RUN_START_TIMEOUT_SECONDS (AC-2.10).
+STILL_STARTING = "STILL_STARTING"
+# 409 BoardCantBeConfirmed: a run already started (AC-2.8, EC-9).
+ALREADY_STARTED = "ALREADY_STARTED"
+# 400 InsufficientBalance (AC-2.2).
+INSUFFICIENT_CREDITS = "INSUFFICIENT_CREDITS"
+# 400 InvalidRunBudget: the board changed since the estimate (AC-2.5).
+INVALID_BUDGET = "INVALID_BUDGET"
+# 409 ConcurrencyConflict: the balance changed at the same moment (AC-2.6).
+BALANCE_CHANGED = "BALANCE_CHANGED"
+# Any other refusal (AC-2.11).
+REFUSED = "REFUSED"
+# A lost confirm answer, and the board still Pending or unreadable (AC-2.9).
+UNCONFIRMED = "UNCONFIRMED"
 
-# Everything except STARTED and NOT_RUNNING_YET means nothing was submitted.
-# Unreached until story 4 maps the server's balance refusal to it.
-INSUFFICIENT_CREDITS = "insufficient_credits"
-SUBMIT_FAILED = "submit_failed"
-NOT_RUNNING_YET = "not_running_yet"
-STARTED = "started"
+START_OUTCOMES = (
+    STARTED,
+    ENDED,
+    NOT_STARTED,
+    STILL_STARTING,
+    ALREADY_STARTED,
+    INSUFFICIENT_CREDITS,
+    INVALID_BUDGET,
+    BALANCE_CHANGED,
+    REFUSED,
+    UNCONFIRMED,
+)
+
+# A run is under way or was: the card follows it.
+SUBMITTED_OUTCOMES = (STARTED, ENDED, STILL_STARTING, ALREADY_STARTED)
+# The server took the confirm, or a run was already under way: the typed
+# budget no longer applies, so the next Pending starts from the default.
+ACCEPTED_OUTCOMES = SUBMITTED_OUTCOMES + (NOT_STARTED,)
+
+INSUFFICIENT_BALANCE_CODE = "Board.Errors.InsufficientBalance"
+INVALID_RUN_BUDGET_CODE = "Board.Errors.InvalidRunBudget"
+CONCURRENCY_CONFLICT_CODE = "Common.Errors.ConcurrencyConflict"
+BOARD_CANT_BE_CONFIRMED_CODE = "Board.Errors.BoardCantBeConfirmed"
+
+# The sentence anakin adds to an insufficient-balance message for an account
+# whose welcome credits wait on the Terms (InstaDeep.Anakin/Boards/Contract/
+# RunBudgetErrors.cs AcceptTermsForWelcomeCredits); melqart matches it too.
+TERMS_SENTENCE = "accept the Terms of Service to receive your welcome credits"
+
+PENDING = "Pending"
+STARTING = "Starting"
+RUNNING_STATES = ("Running", "ReceivingRevisions")
 
 RUN_START_TIMEOUT_SECONDS = 300
+# Each board read here gives up after this long, on the session that never
+# replays: the shared one would hold a slow or 5xx read for about 2 minutes
+# with no update to the progress dialog.
+START_READ_TIMEOUT_SECONDS = 10
+WAIT_READ_INTERVAL_SECONDS = 1
+
+SUBMIT_PERCENT = 25
+WAIT_START_PERCENT = 60
+WAIT_END_PERCENT = 95
+WAITING_TEXT = "Waiting for run to start…"
+RUN_STARTED_TEXT = "Run started"
 
 
 def submitting_text(job_type: str) -> str:
@@ -41,48 +103,200 @@ def submitting_text(job_type: str) -> str:
 @dataclass
 class RoutingJobResult:
     outcome: str
+    # The server's errorMessage only, "" when absent: never a code, a status
+    # or a raw body (AC-2.11).
     message: str = ""
-    status: Optional[int] = None
+    # The last board status the start read, None when it read none.
+    board_status: Optional[str] = None
+    # The run's reserved credits; None for a free run or when unknown.
+    credits_reserved: Optional[Decimal] = None
+    # An insufficient-balance refusal's figures (AC-2.2, AC-2.4).
+    credits_needed: Optional[Decimal] = None
+    balance_in_credits: Optional[Decimal] = None
+    # The refusal asks the account to accept the Terms first (AC-2.3).
+    terms_pending: bool = False
 
     @property
     def submitted(self) -> bool:
-        """Whether the job reached the server. A run that has not turned Running
-        yet is still submitted, and still billable."""
-        return self.outcome in (STARTED, NOT_RUNNING_YET)
+        """Whether a run is under way or was, so the card follows it."""
+        return self.outcome in SUBMITTED_OUTCOMES
+
+    @property
+    def accepted(self) -> bool:
+        """Whether the server took the confirm, or a run was already under
+        way (BudgetFieldState.on_run_attempt). Not for UNCONFIRMED or a
+        refusal, where the user retries with the same budget."""
+        return self.outcome in ACCEPTED_OUTCOMES
+
+
+def is_uncertain(status: Optional[int]) -> bool:
+    """Whether a confirm answer leaves the start unknown (AC-2.9).
+
+    408, 495, 500 and above, or no status: a timeout, a network or TLS
+    failure (the synthetic answers http_helpers.make_request builds) or a
+    server error. The confirm may have reached the server.
+    """
+    return status is None or status in (408, 495) or status >= 500
+
+
+def classify_confirm(response: Any) -> str:
+    """The outcome of a definitive confirm refusal (AC-2.2, AC-2.5, AC-2.6,
+    AC-2.8, AC-2.11)."""
+    code = response.error_code
+    if response.status == 400 and code == INSUFFICIENT_BALANCE_CODE:
+        return INSUFFICIENT_CREDITS
+    if response.status == 400 and code == INVALID_RUN_BUDGET_CODE:
+        return INVALID_BUDGET
+    if response.status == 409 and code == CONCURRENCY_CONFLICT_CODE:
+        return BALANCE_CHANGED
+    if response.status == 409 and code == BOARD_CANT_BE_CONFIRMED_CODE:
+        return ALREADY_STARTED
+    return REFUSED
+
+
+def start_outcome(board: Any) -> Optional[str]:
+    """None while the board is Starting; STARTED for Running or
+    ReceivingRevisions; NOT_STARTED for Pending; ENDED for anything else."""
+    status = board.board_status
+    if status == STARTING:
+        return None
+    if status in RUNNING_STATES:
+        return STARTED
+    if status == PENDING:
+        return NOT_STARTED
+    return ENDED
+
+
+def _positive(amount: Optional[Decimal]) -> Optional[Decimal]:
+    """`amount` when above 0, else None: a free run reserves nothing."""
+    return amount if amount is not None and amount > 0 else None
+
+
+def _reserved_credits(board: Any) -> Optional[Decimal]:
+    """The newest entry's reserved credits; None for a free run (0)."""
+    entry = board.workflow
+    return _positive(entry.credits_reserved if entry is not None else None)
+
+
+def _read_board(client: Any, board_id: str) -> Any:
+    """The board, or None when the read failed."""
+    response = client.check_board_status(
+        board_id, timeout=START_READ_TIMEOUT_SECONDS, retry=False
+    )
+    return response.board if response.success else None
+
+
+def _wait_percent(elapsed: float) -> int:
+    share = min(max(elapsed, 0), RUN_START_TIMEOUT_SECONDS) / RUN_START_TIMEOUT_SECONDS
+    return WAIT_START_PERCENT + int((WAIT_END_PERCENT - WAIT_START_PERCENT) * share)
 
 
 def start_routing_job(
-    client: DeepPCBClient,
+    client: Any,
     board_id: str,
     credits: Optional[int],
     job_type: str,
     on_progress: Optional[Callable[[int, str], None]] = None,
+    sleep: Callable[[float], None] = time.sleep,
+    clock: Callable[[], float] = time.monotonic,
 ) -> RoutingJobResult:
-    """Submit the budget in whole credits (None for a free run), then wait for
-    the run to start. The server checks the balance; no minutes pre-check
-    runs here. on_progress(percent, message) is for a progress indicator."""
-    from ..utils import poll_board_status
+    """Confirm the run with `credits` (None for a free run), then wait for
+    it to leave Starting.
+
+    The confirm goes out once, never again (F-6). A definitive refusal maps
+    through classify_confirm and reads no board. An uncertain answer reads
+    the board once: a failed read or Pending gives UNCONFIRMED, Starting
+    enters the wait, a running or finished status gives its outcome. An
+    accepted confirm shows the wait text at once and enters the wait: a read
+    every second, on_progress after each, until the first status other than
+    Starting, or STILL_STARTING at RUN_START_TIMEOUT_SECONDS on `clock`.
+    on_progress(100, ...) goes out only once the run started, since the
+    panel's dialog hides at 100.
+    """
 
     def progress(percent: int, message: str) -> None:
         if on_progress:
             on_progress(percent, message)
 
-    progress(25, submitting_text(job_type))
-    submit_response = client.submit_board(board_id, credits, job_type)
-    if not submit_response.success:
-        return RoutingJobResult(
-            outcome=SUBMIT_FAILED,
-            message=submit_response.error or "",
-            status=submit_response.status,
+    progress(SUBMIT_PERCENT, submitting_text(job_type))
+    confirm = client.submit_board(board_id, credits, job_type)
+    if confirm.success:
+        progress(WAIT_START_PERCENT, WAITING_TEXT)
+        result = _wait_for_start(
+            client, board_id, None, confirm.credits_reserved, progress, sleep, clock
         )
+    elif is_uncertain(confirm.status):
+        result = _read_back(client, board_id, progress, sleep, clock)
+    else:
+        message = confirm.message or ""
+        return RoutingJobResult(
+            outcome=classify_confirm(confirm),
+            message=message,
+            credits_needed=confirm.credits_needed,
+            balance_in_credits=confirm.balance_in_credits,
+            terms_pending=TERMS_SENTENCE in message,
+        )
+    if result.outcome == STARTED:
+        progress(100, RUN_STARTED_TEXT)
+    return result
 
-    progress(60, "Waiting for run to start…")
-    polling = poll_board_status(client, board_id, "Running", RUN_START_TIMEOUT_SECONDS)
-    progress(100, "Run started")
-    if not polling["success"]:
+
+def _read_back(
+    client: Any,
+    board_id: str,
+    progress: Callable[[int, str], None],
+    sleep: Callable[[float], None],
+    clock: Callable[[], float],
+) -> RoutingJobResult:
+    """The one board read after a lost confirm answer (AC-2.9)."""
+    board = _read_board(client, board_id)
+    progress(WAIT_START_PERCENT, WAITING_TEXT)
+    if board is None or board.board_status == PENDING:
         return RoutingJobResult(
-            outcome=NOT_RUNNING_YET,
-            message=polling["message"],
-            status=polling.get("status"),
+            outcome=UNCONFIRMED,
+            board_status=board.board_status if board is not None else None,
         )
-    return RoutingJobResult(outcome=STARTED)
+    return _wait_for_start(client, board_id, board, None, progress, sleep, clock)
+
+
+def _wait_for_start(
+    client: Any,
+    board_id: str,
+    board: Any,
+    reserved: Optional[Decimal],
+    progress: Callable[[int, str], None],
+    sleep: Callable[[float], None],
+    clock: Callable[[], float],
+) -> RoutingJobResult:
+    """Read every second until the board leaves Starting (AC-2.10).
+
+    `board` is a read already made (the read-back), weighed before the first
+    new read. A failed read counts as still Starting. Reserved credits come
+    from the confirm, else from the newest entry on the first Starting read.
+    """
+    started_at = clock()
+    reserved = _positive(reserved)
+    reserved_known = reserved is not None
+    while True:
+        if board is None:
+            board = _read_board(client, board_id)
+            progress(_wait_percent(clock() - started_at), WAITING_TEXT)
+        if board is not None:
+            if not reserved_known and board.board_status == STARTING:
+                reserved = _reserved_credits(board)
+                reserved_known = True
+            outcome = start_outcome(board)
+            if outcome is not None:
+                return RoutingJobResult(
+                    outcome=outcome,
+                    board_status=board.board_status,
+                    credits_reserved=reserved,
+                )
+        if clock() - started_at >= RUN_START_TIMEOUT_SECONDS:
+            return RoutingJobResult(
+                outcome=STILL_STARTING,
+                board_status=STARTING,
+                credits_reserved=reserved,
+            )
+        sleep(WAIT_READ_INTERVAL_SECONDS)
+        board = None

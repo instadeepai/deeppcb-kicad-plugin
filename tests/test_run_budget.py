@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
 import unittest
 from dataclasses import fields
 from decimal import Decimal
@@ -22,6 +23,7 @@ contracts = load("helpers/contracts.py", "contracts")
 run_budget = load("helpers/run_budget.py", "run_budget")
 
 INELIGIBLE_FIXTURE = REPO_ROOT / "tests" / "fixtures" / "board_pending_ineligible.json"
+FR6_FLOOR = REPO_ROOT / "tests" / "fixtures" / "fr6_floor.json"
 
 PENDING_BOARD = (
     '{"boardStatus": "Pending", "boardPId": "p1",'
@@ -765,11 +767,84 @@ class BudgetViewTest(unittest.TestCase):
             layout(failure_line=True),
         )
 
+    def test_short_by_only_in_field(self):
+        # AC-2.1, AC-1.13, D-5: a shortfall shows Short by and Buy credits
+        # under the field only; INELIGIBLE hides it, and FREE and TOO_LARGE
+        # have no field to fall short.
+        short = Decimal("0.01")
+        self.assertEqual(
+            run_budget.budget_view(run_budget.FIELD, numbers(), shortfall=short),
+            layout(recommended=True, balance=True, field=True, short_by=True),
+        )
+        self.assertFalse(
+            run_budget.budget_view(run_budget.FIELD, numbers(), shortfall=None).short_by
+        )
+        for mode, mode_numbers in (
+            (run_budget.INELIGIBLE, numbers()),
+            (run_budget.FREE, numbers(is_free=True)),
+            (run_budget.TOO_LARGE, too_large()),
+            (run_budget.LOADING, None),
+            (run_budget.FAILED, None),
+        ):
+            with self.subTest(mode=mode):
+                self.assertFalse(
+                    run_budget.budget_view(mode, mode_numbers, shortfall=short).short_by
+                )
+
     def test_failure_and_error_are_keyword_only(self):
         # A third positional argument (story 4's shortfall, say) cannot land
         # in `failure` and show a blank failure line under the field.
         with self.assertRaises(TypeError):
             run_budget.budget_view(run_budget.FIELD, numbers(), Decimal("5"))
+
+
+class ShortfallTest(unittest.TestCase):
+    def test_floored_balance(self):
+        # AC-2.1, AC-2.2, FR-6: the budget minus the balance rounded down to
+        # the cent; None once the balance covers the budget.
+        self.assertEqual(run_budget.shortfall(45, 44.996), Decimal("0.01"))
+        self.assertEqual(run_budget.shortfall(45, Decimal("44.996")), Decimal("0.01"))
+        self.assertIsNone(run_budget.shortfall(45, 45.0))
+        self.assertIsNone(run_budget.shortfall(45, Decimal("100")))
+        self.assertEqual(
+            run_budget.shortfall(Decimal("45.0"), Decimal("0.0")), Decimal("45.0")
+        )
+        # Unknown figures (a free run, a refusal body without them).
+        self.assertIsNone(run_budget.shortfall(None, Decimal("10")))
+        self.assertIsNone(run_budget.shortfall(45, None))
+
+
+class LowerBudgetToTest(unittest.TestCase):
+    def test_floor_and_minimum(self):
+        # AC-2.4: the balance rounded down to whole credits, only when it is
+        # at least the board's minimum.
+        self.assertEqual(run_budget.lower_budget_to(44.996, 27), 44)
+        self.assertEqual(
+            run_budget.lower_budget_to(Decimal("44.996"), Decimal("27")), 44
+        )
+        self.assertIsNone(run_budget.lower_budget_to(26.5, 27))
+        self.assertEqual(run_budget.lower_budget_to(27.0, 27), 27)
+        self.assertIsInstance(run_budget.lower_budget_to(27.0, 27), int)
+        self.assertIsNone(run_budget.lower_budget_to(Decimal("0.0"), Decimal("27.0")))
+        self.assertIsNone(run_budget.lower_budget_to(None, Decimal("27.0")))
+        self.assertIsNone(run_budget.lower_budget_to(Decimal("30"), None))
+
+
+class RunBudgetFloorTest(unittest.TestCase):
+    def test_fr6_fixtures(self):
+        # FR-6, R-6: this module's own cent floor gives 0.29, 1.13, 4.35 and
+        # 44.99 for 0.29, 1.13, 4.35 and 44.996, as floats and as Decimal
+        # from the wire.
+        text = FR6_FLOOR.read_text(encoding="utf-8")
+        as_floats = json.loads(text)["cases"]
+        as_wire = contracts.parse_json(text)["cases"]
+        self.assertEqual(len(as_floats), 4)
+        self.assertIsInstance(as_wire[0]["value"], Decimal)
+        for case in as_floats + as_wire:
+            with self.subTest(value=case["value"]):
+                floored = run_budget.floor_to_cent(case["value"])
+                self.assertEqual(floored, Decimal(case["floor"]))
+                self.assertEqual(str(floored), case["floor"])
 
 
 class CheckBudgetTest(unittest.TestCase):

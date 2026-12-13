@@ -23,6 +23,7 @@ from module_loader import REPO_ROOT, load
 formats = load("helpers/formats.py", "formats")
 contracts = load("helpers/contracts.py", "contracts")
 run_budget = load("helpers/run_budget.py", "run_budget")
+routing_jobs = load("helpers/routing_jobs.py", "routing_jobs")
 
 FR6_FLOOR = REPO_ROOT / "tests" / "fixtures" / "fr6_floor.json"
 
@@ -189,6 +190,18 @@ class FixedCopyTest(unittest.TestCase):
         # AC-1.7: a free run's line, word for word; a sentence, so no colon.
         self.assertEqual(formats.ADMIN_RUN_TEXT, "Admin runs spend no credits.")
 
+    def test_start_dialogs(self):
+        # AC-2.6, AC-2.9, AC-2.11: the start dialogs' fixed copy, word for word.
+        self.assertEqual(
+            formats.BALANCE_CHANGED_TEXT, "Your balance changed. Try again."
+        )
+        self.assertEqual(
+            formats.UNCONFIRMED_TEXT,
+            "We couldn't confirm that the run started. Check your connection and "
+            "try again.",
+        )
+        self.assertEqual(formats.START_REFUSED_TITLE, "Could not start routing")
+
     def test_every_estimate_failure_has_its_line(self):
         # AC-1.8: each failure kind an EstimateView holds maps to its line;
         # no failure shows no line.
@@ -201,6 +214,82 @@ class FixedCopyTest(unittest.TestCase):
             formats.ESTIMATE_FAILED_TEXT,
         )
         self.assertEqual(formats.estimate_failure_text(None), "")
+
+
+class ShortByTextTest(unittest.TestCase):
+    def test_units(self):
+        # AC-2.1, FR-6: "{N credits}", "credit" for exactly 1, cents kept.
+        self.assertEqual(formats.short_by_text(Decimal("1")), "Short by 1 credit")
+        self.assertEqual(
+            formats.short_by_text(Decimal("0.01")), "Short by 0.01 credits"
+        )
+        self.assertEqual(formats.short_by_text(Decimal("45.0")), "Short by 45 credits")
+        self.assertEqual(formats.short_by_text(5000), "Short by 5,000 credits")
+
+    def test_lower_budget_button(self):
+        # AC-2.4, FR-6: "{N}" prints the amount only; "credits" is literal.
+        self.assertEqual(
+            formats.lower_budget_text(44), "Lower the budget to 44 credits"
+        )
+        self.assertEqual(
+            formats.lower_budget_text(1234), "Lower the budget to 1,234 credits"
+        )
+
+
+class StartOutcomeTextTest(unittest.TestCase):
+    def test_with_and_without_credits(self):
+        # AC-2.10, FR-6: the reserved credits per FR-6, and no credits clause
+        # for a free run.
+        self.assertEqual(
+            formats.start_outcome_text("NOT_STARTED", Decimal("45.0")),
+            "The run could not start. Its 45 credits are back in your balance.",
+        )
+        self.assertEqual(
+            formats.start_outcome_text("STILL_STARTING", Decimal("45.0")),
+            "The run is still starting. 45 credits are reserved; a run that never "
+            "starts gets them all back.",
+        )
+        self.assertEqual(
+            formats.start_outcome_text("STILL_STARTING", Decimal("1234.5")),
+            "The run is still starting. 1,234.50 credits are reserved; a run that "
+            "never starts gets them all back.",
+        )
+        self.assertEqual(
+            formats.start_outcome_text("NOT_STARTED", None), "The run could not start."
+        )
+        self.assertEqual(
+            formats.start_outcome_text("STILL_STARTING", None),
+            "The run is still starting.",
+        )
+        self.assertEqual(
+            formats.start_outcome_text("BALANCE_CHANGED", None),
+            formats.BALANCE_CHANGED_TEXT,
+        )
+        self.assertEqual(
+            formats.start_outcome_text("UNCONFIRMED", None), formats.UNCONFIRMED_TEXT
+        )
+
+
+class OutcomeTextCoverageTest(unittest.TestCase):
+    def test_start_outcomes(self):
+        # AC-2.2 to AC-2.11: every start outcome routing_jobs returns has its
+        # entry here, so a new outcome cannot reach the panel with no text.
+        # "" for the outcomes whose dialog shows the server's message, or
+        # that show no dialog; no text holds a code or a status.
+        with_text = {
+            routing_jobs.NOT_STARTED,
+            routing_jobs.STILL_STARTING,
+            routing_jobs.BALANCE_CHANGED,
+            routing_jobs.UNCONFIRMED,
+        }
+        self.assertEqual(len(routing_jobs.START_OUTCOMES), 10)
+        for outcome in routing_jobs.START_OUTCOMES:
+            for credits in (Decimal("45.0"), None):
+                with self.subTest(outcome=outcome, credits=credits):
+                    text = formats.start_outcome_text(outcome, credits)
+                    self.assertEqual(bool(text), outcome in with_text)
+                    self.assertNotIn(outcome, text)
+                    self.assertNotIn("Errors.", text)
 
 
 class FormatDateTest(unittest.TestCase):

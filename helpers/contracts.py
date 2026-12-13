@@ -20,12 +20,6 @@ from typing import Any, Optional, List
 from dataclasses import dataclass, field
 
 
-# Board status vocabulary, shared by the panel and the sync policy.
-TERMINAL_STATES = ("Stopped", "Failed", "Done")
-ACTIVE_STATES = ("Running", "ReceivingRevisions", "Starting")
-PRE_RUN_STATES = ("Pending", "Created")
-
-
 @dataclass
 class CreateBoardRequest:
     board_name: str
@@ -137,6 +131,10 @@ class Workflow:
     started_on: Optional[str]
     workflow_timeout: Optional[int]
     revisions: List[Revision] = field(default_factory=list)
+    # The credits the run reserved from the balance when it started: its
+    # budget. 0 for a run that reserved nothing (free, admin); None when the
+    # entry carries no number.
+    credits_reserved: Optional[Decimal] = None
 
     @staticmethod
     def from_dict(data: dict) -> "Workflow":
@@ -145,6 +143,7 @@ class Workflow:
             started_on=data.get("startedOn"),
             workflow_timeout=data.get("workflowTimeOut"),
             revisions=[Revision.from_dict(r) for r in data.get("revisions", [])],
+            credits_reserved=to_credits(data.get("creditsReserved")),
         )
 
 
@@ -189,6 +188,17 @@ class RoutingEligibility:
         )
 
 
+# Board status vocabulary, shared by the panel, the sync policy and the board
+# predicates below. The server never sends "Created" (FR-7).
+PRE_RUN_STATES = ("Pending",)
+STARTING_STATES = ("Starting",)
+RUNNING_STATES = ("Running", "ReceivingRevisions")
+# Auto-render and the fast poll (helpers/solution_sync.py) key on these.
+ACTIVE_STATES = RUNNING_STATES + STARTING_STATES
+# StopFailed behaves like Stopped: New Job, no Stop (FR-7, AC-3.10).
+TERMINAL_STATES = ("Stopped", "StopFailed", "Failed", "Done")
+
+
 @dataclass
 class DeepPCBBoard:
     board_status: str
@@ -218,6 +228,18 @@ class DeepPCBBoard:
                 data.get("routingEligibility")
             ),
         )
+
+    def is_pre_run(self) -> bool:
+        return self.board_status in PRE_RUN_STATES
+
+    def is_starting(self) -> bool:
+        return self.board_status in STARTING_STATES
+
+    def is_running(self) -> bool:
+        return self.board_status in RUNNING_STATES
+
+    def is_finished(self) -> bool:
+        return self.board_status in TERMINAL_STATES
 
     def get_latest_revision(self) -> Optional[Revision]:
         if self.workflows and self.workflows[-1].revisions:
@@ -346,9 +368,57 @@ class BoardCreateResponse:
 
 @dataclass
 class BoardSubmitResponse:
+    """The confirm's answer (PATCH /boards/{id}/confirm)."""
+
     status: int
     success: bool
     error: Optional[str] = None
+    # The body's errorCode on a non-2xx answer, e.g. "Board.Errors.InsufficientBalance".
+    error_code: Optional[str] = None
+    # The server's errorMessage, "" when absent: never a code or a raw body.
+    message: str = ""
+    # An insufficient-balance refusal's figures, beside errorCode in its body.
+    credits_needed: Optional[Decimal] = None
+    balance_in_credits: Optional[Decimal] = None
+    # The 200 body's run.creditsReserved; None for a free run (run is null).
+    credits_reserved: Optional[Decimal] = None
+
+    @staticmethod
+    def from_result(result: dict) -> "BoardSubmitResponse":
+        """Build the response from a `make_request` result. Never raises.
+
+        A 200 whose body is not the expected JSON still means the server took
+        the confirm: it stays a success with no reserved credits, and the
+        start reads them from the board.
+        """
+        status = result.get("status", 0)
+        if not result.get("success"):
+            body = result.get("error_body")
+            if not isinstance(body, dict):
+                body = {}
+            message = result.get("error_message")
+            return BoardSubmitResponse(
+                status=status,
+                success=False,
+                error=result.get("response") or "",
+                error_code=result.get("error_code"),
+                message=message if isinstance(message, str) else "",
+                credits_needed=to_credits(body.get("creditsNeeded")),
+                balance_in_credits=to_credits(body.get("balanceInCredits")),
+            )
+        try:
+            body = parse_json(result.get("response") or "")
+        except (ValueError, TypeError, ArithmeticError):
+            # ValueError covers JSONDecodeError; ArithmeticError a number
+            # Decimal cannot hold.
+            body = None
+        run = body.get("run") if isinstance(body, dict) else None
+        reserved = (
+            to_credits(run.get("creditsReserved")) if isinstance(run, dict) else None
+        )
+        return BoardSubmitResponse(
+            status=status, success=True, credits_reserved=reserved
+        )
 
 
 @dataclass

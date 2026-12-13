@@ -74,6 +74,32 @@ RECOMMENDED_LABEL = "Recommended for this board:"
 BALANCE_LABEL = "Balance:"
 BUDGET_LABEL = "Budget (credits):"
 
+# AC-2.6: the confirm answered that the balance changed at the same moment.
+BALANCE_CHANGED_TEXT = "Your balance changed. Try again."
+
+# AC-2.9: a lost confirm answer, and the board still Pending.
+UNCONFIRMED_TEXT = (
+    "We couldn't confirm that the run started. Check your connection and try again."
+)
+
+# AC-2.11: any other refusal, with the server's message.
+START_REFUSED_TITLE = "Could not start routing"
+
+# Keyed by the start outcomes helpers/routing_jobs.py returns. "" where no
+# sentence of this module shows: the run started or ended (no dialog), or the
+# dialog shows the server's message. NOT_STARTED and STILL_STARTING embed the
+# reserved credits, so start_outcome_text builds them.
+_START_OUTCOME_TEXTS = {
+    "STARTED": "",
+    "ENDED": "",
+    "ALREADY_STARTED": "",
+    "INSUFFICIENT_CREDITS": "",
+    "INVALID_BUDGET": "",
+    "REFUSED": "",
+    "BALANCE_CHANGED": BALANCE_CHANGED_TEXT,
+    "UNCONFIRMED": UNCONFIRMED_TEXT,
+}
+
 # Keyed by the failure kinds helpers/run_budget.py EstimateView holds.
 _ESTIMATE_FAILURES = {
     "KEY_REFUSED": KEY_REFUSED_TEXT,
@@ -170,3 +196,38 @@ def budget_error_text(code: str, minimum: Any, cap: Any) -> str:
 def estimate_failure_text(failure: Optional[str]) -> str:
     """The AC-1.8 line for the failure an EstimateView holds; "" for none."""
     return _ESTIMATE_FAILURES.get(failure, "")
+
+
+def short_by_text(amount: Any) -> str:
+    """AC-2.1's line under the field: "Short by 5 credits"."""
+    return f"Short by {format_credits(amount)}"
+
+
+def lower_budget_text(credits: Any) -> str:
+    """AC-2.4's button: "Lower the budget to 44 credits" (`{N}` prints the
+    amount only, so "credits" stays plural)."""
+    return f"Lower the budget to {format_amount(credits)} credits"
+
+
+def start_outcome_text(outcome: str, credits_reserved: Any) -> str:
+    """The sentence a start outcome's dialog shows (AC-2.6, AC-2.9, AC-2.10).
+
+    NOT_STARTED and STILL_STARTING drop the credits clause when
+    `credits_reserved` is None (a free run, or none known). "" for an
+    outcome whose dialog shows the server's message, or that shows none.
+    """
+    if outcome == "NOT_STARTED":
+        if credits_reserved is None:
+            return "The run could not start."
+        return (
+            "The run could not start. Its "
+            f"{format_credits(credits_reserved)} are back in your balance."
+        )
+    if outcome == "STILL_STARTING":
+        if credits_reserved is None:
+            return "The run is still starting."
+        return (
+            f"The run is still starting. {format_credits(credits_reserved)} are "
+            "reserved; a run that never starts gets them all back."
+        )
+    return _START_OUTCOME_TEXTS[outcome]
