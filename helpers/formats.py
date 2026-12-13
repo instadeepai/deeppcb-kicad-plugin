@@ -86,6 +86,15 @@ UNCONFIRMED_TEXT = (
 # AC-2.11: any other refusal, with the server's message.
 START_REFUSED_TITLE = "Could not start routing"
 
+# v1.3.0's do-not-edit note under the card while a run goes.
+DO_NOT_EDIT_TEXT = (
+    "Please avoid modifying the board while the job is running. Use Stop to make "
+    "changes."
+)
+
+# AC-3.7: the note adds this when the run took a budget.
+STOP_RETURNS_CREDITS_TEXT = "Stop returns the unused credits."
+
 # Keyed by the start outcomes helpers/routing_jobs.py returns. "" where no
 # sentence of this module shows: the run started or ended (no dialog), or the
 # dialog shows the server's message. NOT_STARTED and STILL_STARTING embed the
@@ -235,3 +244,62 @@ def start_outcome_text(outcome: str, credits_reserved: Any) -> str:
             "reserved; a run that never starts gets them all back."
         )
     return _START_OUTCOME_TEXTS[outcome]
+
+
+def format_time_left(seconds: int) -> str:
+    """AC-3.2: "{h}h {m}m left" from 1 hour up, "{m}m {s}s left" below."""
+    hours, rest = divmod(seconds, 3600)
+    minutes, secs = divmod(rest, 60)
+    if hours:
+        return f"{hours}h {minutes}m left"
+    return f"{minutes}m {secs}s left"
+
+
+def run_line(progress: Any) -> str:
+    """AC-3.1 to AC-3.3: "8m 25s left · 8.41 of 20 credits left", or the
+    time alone for a run with no credits clause; "" for no progress.
+
+    `progress` is a helpers/run_card.py RunProgress. The credits left are
+    rounded down to the cent; whole amounts show no decimals (FR-6).
+    """
+    if progress is None:
+        return ""
+    time_left = format_time_left(progress.seconds_left)
+    if progress.budget is None or progress.credits_left is None:
+        return time_left
+    return (
+        f"{time_left} · {format_amount(floor_to_cent(progress.credits_left))} of "
+        f"{format_amount(progress.budget)} credits left"
+    )
+
+
+def paused_text(until: datetime, tz: Optional[tzinfo] = None) -> str:
+    """AC-3.11: the card's line while a deployment pauses the run, with the
+    pause deadline per FR-6, in local time unless `tz` is given."""
+    return (
+        "Paused by a DeepPCB update. DeepPCB continues it by "
+        f"{format_date(until, tz)}, or returns its unused credits. You can stop "
+        "it once it continues."
+    )
+
+
+def do_not_edit_text(budget_note: bool) -> str:
+    """The note under the card while a run goes; with `budget_note` (the run
+    took a budget) it adds "Stop returns the unused credits." (AC-3.7)."""
+    if budget_note:
+        return f"{DO_NOT_EDIT_TEXT} {STOP_RETURNS_CREDITS_TEXT}"
+    return DO_NOT_EDIT_TEXT
+
+
+def card_line_text(line: Any, tz: Optional[tzinfo] = None) -> str:
+    """The sentence of a helpers/run_card.py CardLine; "" for no line.
+
+    Keyed by the run_card line kinds, which this module cannot import.
+    """
+    if line is None:
+        return ""
+    if line.kind == "PAUSED":
+        return paused_text(line.value, tz)
+    if line.kind == "RUN":
+        return run_line(line.value)
+    raise ValueError(f"no card line text for {line.kind!r}")

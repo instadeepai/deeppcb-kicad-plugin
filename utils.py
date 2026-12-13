@@ -16,7 +16,6 @@ import os
 import wx
 import pcbnew
 import time
-from datetime import datetime
 from .helpers import DeepPCBClient
 
 
@@ -278,60 +277,62 @@ def _detach_track(board, track) -> None:
 
 
 def load_and_render_board(solution_filename):
+    """Load a solution file onto the open board.
+
+    Raises on failure and opens no dialog: the caller
+    (BoardStatusPanel._render_revision) shows "Render Error" for Render
+    Solution and the pending solution line for a background render, which
+    may never open a modal (NFH-3).
+    """
     from .parser import (
         parse_sexp_string,
         extract_tracks_from_sexp,
         extract_footprints_from_sexp,
     )
 
-    try:
-        if not os.path.isfile(solution_filename):
-            raise FileNotFoundError(f"File does not exist: {solution_filename}")
+    if not os.path.isfile(solution_filename):
+        raise FileNotFoundError(f"File does not exist: {solution_filename}")
 
-        board = pcbnew.GetBoard()
-        if not board or not hasattr(board, "GetTracks"):
-            raise RuntimeError(
-                "No active board found. Please open your .kicad_pcb file in the PCB Editor."
-            )
-
-        with open(solution_filename, "r", encoding="utf-8") as f:
-            file_content = f.read()
-
-        parsed_data = parse_sexp_string(file_content)
-        track_dicts = extract_tracks_from_sexp(parsed_data)
-        footprint_dicts = extract_footprints_from_sexp(parsed_data)
-
-        existing_tracks = list(board.GetTracks())
-        for track in existing_tracks:
-            _detach_track(board, track)
-
-        # Create and add tracks from the solution file
-        added_count = 0
-        for track_dict in track_dicts:
-            track = create_track_from_dict(board, track_dict)
-            print(
-                f"Track created: {track.GetStart()}, {track.GetEnd()}, {track.GetWidth()}, {track.GetLayer()}, {track.GetNet()}"
-            )
-            if track:
-                board.Add(track)
-                added_count += 1
-
-        print(f"Added {added_count} tracks from solution file")
-
-        # Update footprint positions and rotations
-        updated_count, not_found = update_footprint_positions(board, footprint_dicts)
-        print(f"Updated {updated_count} footprint positions from solution file")
-        if not_found:
-            print(
-                f'Warning: {len(not_found)} footprints not found on current board: {", ".join(not_found)}'
-            )
-
-        # Refresh the display
-        pcbnew.Refresh()
-    except Exception as e:
-        wx.MessageBox(
-            f"{e}", "Error while loading and rendering board:", wx.OK | wx.ICON_ERROR
+    board = pcbnew.GetBoard()
+    if not board or not hasattr(board, "GetTracks"):
+        raise RuntimeError(
+            "No active board found. Please open your .kicad_pcb file in the PCB Editor."
         )
+
+    with open(solution_filename, "r", encoding="utf-8") as f:
+        file_content = f.read()
+
+    parsed_data = parse_sexp_string(file_content)
+    track_dicts = extract_tracks_from_sexp(parsed_data)
+    footprint_dicts = extract_footprints_from_sexp(parsed_data)
+
+    existing_tracks = list(board.GetTracks())
+    for track in existing_tracks:
+        _detach_track(board, track)
+
+    # Create and add tracks from the solution file
+    added_count = 0
+    for track_dict in track_dicts:
+        track = create_track_from_dict(board, track_dict)
+        print(
+            f"Track created: {track.GetStart()}, {track.GetEnd()}, {track.GetWidth()}, {track.GetLayer()}, {track.GetNet()}"
+        )
+        if track:
+            board.Add(track)
+            added_count += 1
+
+    print(f"Added {added_count} tracks from solution file")
+
+    # Update footprint positions and rotations
+    updated_count, not_found = update_footprint_positions(board, footprint_dicts)
+    print(f"Updated {updated_count} footprint positions from solution file")
+    if not_found:
+        print(
+            f'Warning: {len(not_found)} footprints not found on current board: {", ".join(not_found)}'
+        )
+
+    # Refresh the display
+    pcbnew.Refresh()
 
 
 def poll_board_status(
@@ -347,7 +348,7 @@ def poll_board_status(
     Parameters:
         client: DeepPCBClient instance
         board_id: The unique identifier of the board to check
-        expected_status: The expected board status to wait for (e.g., "Created", "Running", "Completed")
+        expected_status: The expected board status to wait for (e.g., "Running", "Completed")
         timeout: Maximum time to wait in seconds (default: 10)
         poll_interval: Time between polls in seconds (default: 1)
 
@@ -399,45 +400,3 @@ def poll_board_status(
         "message": "Failed to get board status - timeout reached without successful response",
         "timeout": True,
     }
-
-
-def calculate_remaining_time(started_on_str, timeout_minutes):
-    """
-    Calculate the remaining time for a workflow based on start time and timeout.
-
-    Parameters:
-        started_on_str (str): ISO 8601 timestamp string (e.g., "2025-12-01T11:47:21.209851+00:00")
-        timeout_minutes (int/float): Timeout duration in minutes
-
-    Returns:
-        Dict containing:
-            - success (bool): True if calculation was successful
-            - remaining_minutes (int): Remaining minutes
-            - remaining_seconds (int): Remaining seconds (within the current minute)
-            - total_remaining_seconds (int): Total remaining time in seconds
-            - message (str): Formatted time string (e.g., "45m 30s remaining")
-    """
-    try:
-        started_on = datetime.fromisoformat(started_on_str.replace("Z", "+00:00"))
-        current_time = datetime.now(started_on.tzinfo)
-        elapsed_time_minutes = (current_time - started_on).total_seconds() / 60
-        remaining_seconds = max(0, int((timeout_minutes - elapsed_time_minutes) * 60))
-        remaining_minutes = remaining_seconds // 60
-        remaining_secs = remaining_seconds % 60
-
-        return {
-            "success": True,
-            "remaining_minutes": remaining_minutes,
-            "remaining_seconds": remaining_secs,
-            "total_remaining_seconds": remaining_seconds,
-            "message": f"{remaining_minutes}m {remaining_secs}s remaining",
-        }
-    except (ValueError, TypeError, AttributeError) as e:
-        return {
-            "success": False,
-            "remaining_minutes": 0,
-            "remaining_seconds": 0,
-            "total_remaining_seconds": 0,
-            "message": "Time calculation unavailable",
-            "error": str(e),
-        }

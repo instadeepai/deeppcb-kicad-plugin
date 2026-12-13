@@ -21,7 +21,11 @@ from module_loader import REPO_ROOT, load
 
 contracts = load("helpers/contracts.py", "contracts")
 
-INELIGIBLE_FIXTURE = REPO_ROOT / "tests" / "fixtures" / "board_pending_ineligible.json"
+FIXTURES = REPO_ROOT / "tests" / "fixtures"
+INELIGIBLE_FIXTURE = FIXTURES / "board_pending_ineligible.json"
+RUNNING_FIXTURE = FIXTURES / "board_running.json"
+PAUSED_FIXTURE = FIXTURES / "board_paused.json"
+CONTINUED_FIXTURE = FIXTURES / "board_continued.json"
 
 
 def utc(*args) -> datetime:
@@ -447,6 +451,100 @@ class WorkflowTest(unittest.TestCase):
         empty = contracts.Workflow.from_dict({"jobType": "Routing"})
         self.assertIsNone(empty.credits_reserved)
 
+    def test_new_fields(self):
+        # AC-3.1, AC-3.2, AC-3.6, R-7: the entry's id, its start and end as
+        # aware UTC times from 7 fraction digits, and the entry it continues;
+        # the batch timeout is gone (FR-7).
+        board = board_from_text(RUNNING_FIXTURE.read_text(encoding="utf-8"))
+        entry = board.newest_workflow()
+        self.assertEqual(entry.id, "00000000-0000-0000-0000-000000000001")
+        self.assertEqual(entry.started_on, utc(2026, 12, 13, 10, 0, 0, 123456))
+        self.assertEqual(entry.ends_on, utc(2026, 12, 13, 10, 20, 0, 123456))
+        self.assertEqual((entry.ends_on - entry.started_on).total_seconds(), 1200)
+        self.assertIsNone(entry.continues_workflow_id)
+        self.assertEqual(entry.credits_reserved, Decimal("20.0"))
+        self.assertFalse(hasattr(entry, "workflow_timeout"))
+        self.assertIsNone(board.awaits_system_resume_until)
+
+        continued = board_from_text(CONTINUED_FIXTURE.read_text(encoding="utf-8"))
+        head, continuation = continued.workflows
+        self.assertEqual(continuation.continues_workflow_id, head.id)
+        self.assertEqual(continuation.credits_reserved, Decimal("0.0"))
+        self.assertIs(continued.newest_workflow(), continuation)
+
+        # AC-3.4: no start reported yet.
+        pending = contracts.Workflow.from_dict(
+            {"jobType": "Routing", "startedOn": None, "endsOn": None}
+        )
+        self.assertIsNone(pending.started_on)
+        self.assertIsNone(pending.ends_on)
+        self.assertIsNone(pending.id)
+
+
+class BoardPauseTest(unittest.TestCase):
+    def test_awaits_system_resume_until(self):
+        # AC-3.11: the pause deadline as an aware UTC time; a board read with
+        # the field null or missing reads None.
+        paused = board_from_text(PAUSED_FIXTURE.read_text(encoding="utf-8"))
+        self.assertEqual(paused.board_status, "Stopped")
+        self.assertEqual(
+            paused.awaits_system_resume_until, utc(2026, 12, 13, 12, 8, 35, 123456)
+        )
+        for text in (
+            '{"boardStatus": "Running", "awaitsSystemResumeUntil": null}',
+            '{"boardStatus": "Running"}',
+        ):
+            with self.subTest(text=text):
+                self.assertIsNone(board_from_text(text).awaits_system_resume_until)
+
+
+def chain_board(*entries):
+    """A Running board whose workflows are (id, continuesWorkflowId) pairs,
+    oldest first, each reserving 10 credits unless it continues another."""
+    workflows = [
+        {
+            "id": entry_id,
+            "jobType": "Routing",
+            "creditsReserved": 0.0 if continues else 10.0,
+            "continuesWorkflowId": continues,
+            "revisions": [],
+        }
+        for entry_id, continues in entries
+    ]
+    return board_from_text(
+        json.dumps({"boardStatus": "Running", "workflows": workflows})
+    )
+
+
+class BudgetWorkflowTest(unittest.TestCase):
+    def test_chain_head(self):
+        # AC-3.6, F-2: the budget comes from the head of the newest entry's
+        # continuesWorkflowId chain, never workflows[0] or an earlier run.
+        cases = {
+            "single": ([("A", None)], "A"),
+            "A then B": ([("A", None), ("B", "A")], "A"),
+            "A, B, C": ([("A", None), ("B", "A"), ("C", "B")], "A"),
+            "an earlier unrelated run": ([("X", None), ("A", None)], "A"),
+            "an earlier run, then A and B": (
+                [("X", None), ("A", None), ("B", "A")],
+                "A",
+            ),
+        }
+        for name, (entries, head_id) in cases.items():
+            with self.subTest(case=name):
+                head = chain_board(*entries).budget_workflow()
+                self.assertEqual(head.id, head_id)
+        # A broken chain, a loop and a board with no entry give None.
+        for name, entries in {
+            "broken chain": [("B", "A")],
+            "broken after an earlier run": [("X", None), ("C", "B")],
+            "loop": [("A", "B"), ("B", "A")],
+            "self loop": [("A", "A")],
+            "no entry": [],
+        }.items():
+            with self.subTest(case=name):
+                self.assertIsNone(chain_board(*entries).budget_workflow())
+
 
 class BoardPredicatesTest(unittest.TestCase):
     def test_statuses(self):
@@ -492,6 +590,17 @@ class StatusTuplesTest(unittest.TestCase):
         )
         self.assertEqual(
             set(contracts.ACTIVE_STATES), {"Running", "ReceivingRevisions", "Starting"}
+        )
+
+    def test_stopping_polls_fast(self):
+        # AC-3.9: StopRequested polls at the active rate, yet stays out of
+        # ACTIVE_STATES, which also enables Stop and auto-render.
+        self.assertEqual(contracts.STOPPING_STATES, ("StopRequested",))
+        self.assertIn("StopRequested", contracts.FAST_POLL_STATES)
+        self.assertNotIn("StopRequested", contracts.ACTIVE_STATES)
+        self.assertEqual(
+            set(contracts.FAST_POLL_STATES),
+            set(contracts.ACTIVE_STATES) | {"StopRequested"},
         )
 
 

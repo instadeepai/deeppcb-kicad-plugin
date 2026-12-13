@@ -26,7 +26,6 @@ def board_response(status, revisions):
     workflow = {
         "jobType": "Routing",
         "startedOn": "2026-12-13T10:00:00.1234567Z",
-        "workflowTimeOut": 30,
         "revisions": [
             {
                 "revisionNumber": n,
@@ -100,9 +99,8 @@ class NoBaselineTickTest(unittest.TestCase):
     def test_tick_after_baseline_offers_a_newer_revision(self):
         # Story 1 AC: once an answer set the baseline, a newer revision is
         # offered as before.
-        response = board_response("Stopped", (0, 1, 2))
-        recorder = Recorder(response)
-        recorder.sync.set_baseline(response.board.get_revision(1))
+        recorder = Recorder(board_response("Stopped", (0, 1, 2)))
+        recorder.sync.set_baseline(board_response("Stopped", (0, 1)).board)
         recorder.sync.tick()
         self.assertEqual(recorder.kinds(), ["status", "offer"])
         self.assertEqual(recorder.posts[1][1], 2)
@@ -111,9 +109,52 @@ class NoBaselineTickTest(unittest.TestCase):
         # Story 1 AC: the revision the baseline holds is not new.
         response = board_response("Stopped", (0, 1, 2))
         recorder = Recorder(response)
-        recorder.sync.set_baseline(response.board.get_latest_revision())
+        recorder.sync.set_baseline(response.board)
         recorder.sync.tick()
         self.assertEqual(recorder.kinds(), ["status"])
+
+
+class BaselineTest(unittest.TestCase):
+    def test_running_board_polls_fast_from_open(self):
+        # FR-4, story AC: the open read's board seeds the sync, so a running
+        # board polls every 5 s from the first interval, not after a 60 s
+        # first tick.
+        for status in ("Running", "ReceivingRevisions", "Starting"):
+            with self.subTest(status=status):
+                response = board_response(status, (0, 1))
+                recorder = Recorder(response)
+                self.assertEqual(
+                    recorder.sync.poll_interval_seconds(),
+                    sync_module.IDLE_POLL_INTERVAL_SECONDS,
+                )
+                recorder.sync.set_baseline(response.board)
+                self.assertIs(recorder.sync.board, response.board)
+                self.assertEqual(
+                    recorder.sync.poll_interval_seconds(),
+                    sync_module.ACTIVE_POLL_INTERVAL_SECONDS,
+                )
+                self.assertEqual(recorder.sync.handled.revision_number, 1)
+
+    def test_finished_board_stays_idle(self):
+        # FR-4: a finished board keeps the 60 s interval, and the baseline
+        # opens no auto-render window (it is not bump_window).
+        response = board_response("Stopped", (0, 1))
+        recorder = Recorder(response)
+        recorder.sync.set_baseline(response.board)
+        self.assertEqual(
+            recorder.sync.poll_interval_seconds(),
+            sync_module.IDLE_POLL_INTERVAL_SECONDS,
+        )
+        self.assertFalse(recorder.sync.auto_render_allowed())
+
+    def test_board_with_no_revision(self):
+        # Story 1 AC: a board with no revision still sets the baseline, and
+        # its first revision counts as new.
+        response = board_response("Running", ())
+        recorder = Recorder(response)
+        recorder.sync.set_baseline(response.board)
+        self.assertTrue(recorder.sync.baseline_set)
+        self.assertIsNone(recorder.sync.handled)
 
 
 class TickStampTest(unittest.TestCase):

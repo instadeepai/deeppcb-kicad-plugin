@@ -24,6 +24,7 @@ formats = load("helpers/formats.py", "formats")
 contracts = load("helpers/contracts.py", "contracts")
 run_budget = load("helpers/run_budget.py", "run_budget")
 routing_jobs = load("helpers/routing_jobs.py", "routing_jobs")
+run_card = load("helpers/run_card.py", "run_card")
 
 FR6_FLOOR = REPO_ROOT / "tests" / "fixtures" / "fr6_floor.json"
 
@@ -297,6 +298,28 @@ class OutcomeTextCoverageTest(unittest.TestCase):
                     self.assertNotIn(outcome, text)
                     self.assertNotIn("Errors.", text)
 
+    def test_card_lines(self):
+        # AC-3.1, AC-3.11: every line kind run_card gives has its sentence,
+        # so a new kind cannot reach the card with no text.
+        values = {
+            run_card.PAUSED_LINE: datetime(2026, 12, 13, 12, 8, tzinfo=timezone.utc),
+            run_card.RUN_LINE: run_card.RunProgress(505, None, None),
+        }
+        self.assertEqual(set(values), set(run_card.LINE_KINDS))
+        for kind in run_card.LINE_KINDS:
+            with self.subTest(kind=kind):
+                line = run_card.CardLine(kind, values[kind])
+                self.assertTrue(formats.card_line_text(line, timezone.utc))
+        self.assertEqual(formats.card_line_text(None), "")
+        self.assertEqual(
+            formats.card_line_text(
+                run_card.CardLine(
+                    run_card.RUN_LINE, run_card.RunProgress(505, None, None)
+                )
+            ),
+            "8m 25s left",
+        )
+
 
 class FormatDateTest(unittest.TestCase):
     MONTHS = (
@@ -359,6 +382,91 @@ class FormatDateTest(unittest.TestCase):
             formats.format_date(moment),
             f"{local.day:02d} {self.MONTHS[local.month - 1]} {local.year}, "
             f"{local.hour:02d}:{local.minute:02d}",
+        )
+
+
+class FormatTimeLeftTest(unittest.TestCase):
+    def test_thresholds(self):
+        # AC-3.2: "{h}h {m}m left" from 1 hour up, "{m}m {s}s left" below.
+        cases = {
+            505: "8m 25s left",
+            3599: "59m 59s left",
+            3600: "1h 0m left",
+            7325: "2h 2m left",
+            0: "0m 0s left",
+        }
+        for seconds, expected in cases.items():
+            with self.subTest(seconds=seconds):
+                self.assertEqual(formats.format_time_left(seconds), expected)
+
+
+class RunLineTest(unittest.TestCase):
+    def test_with_and_without_budget(self):
+        # AC-3.1, AC-3.2, AC-3.3, FR-6: credits left floored to the cent,
+        # whole amounts without decimals, en-US grouping; the time alone
+        # without a credits clause; nothing without progress (AC-3.4).
+        progress = run_card.RunProgress
+        twenty = Decimal("20.0")
+        cases = (
+            (
+                progress(505, twenty, twenty * Decimal(505) / Decimal(1200)),
+                "8m 25s left · 8.41 of 20 credits left",
+            ),
+            (
+                progress(600, Decimal("50.0"), Decimal("10")),
+                "10m 0s left · 10 of 50 credits left",
+            ),
+            (
+                progress(30, twenty, Decimal("9.999")),
+                "0m 30s left · 9.99 of 20 credits left",
+            ),
+            (
+                progress(3725, Decimal("5000.0"), Decimal("1234.5")),
+                "1h 2m left · 1,234.50 of 5,000 credits left",
+            ),
+            (progress(0, twenty, Decimal("0")), "0m 0s left · 0 of 20 credits left"),
+            (progress(505, None, None), "8m 25s left"),
+            (progress(505, twenty, None), "8m 25s left"),
+        )
+        for value, expected in cases:
+            with self.subTest(value=value):
+                self.assertEqual(formats.run_line(value), expected)
+        self.assertEqual(formats.run_line(None), "")
+
+
+class PausedTextTest(unittest.TestCase):
+    def test_copy(self):
+        # AC-3.11, FR-6: the Paused line word for word, with the deadline as
+        # "dd Mon yyyy, HH:mm" in the given zone.
+        until = datetime(2026, 12, 13, 12, 8, 35, 123456, tzinfo=timezone.utc)
+        self.assertEqual(
+            formats.paused_text(until, timezone.utc),
+            "Paused by a DeepPCB update. DeepPCB continues it by 13 Dec 2026, "
+            "12:08, or returns its unused credits. You can stop it once it "
+            "continues.",
+        )
+        self.assertIn(
+            "by 13 Dec 2026, 13:08,",
+            formats.paused_text(until, timezone(timedelta(hours=1))),
+        )
+
+
+class DoNotEditTextTest(unittest.TestCase):
+    def test_budget_note(self):
+        # AC-3.7: the note adds "Stop returns the unused credits." only when
+        # the run took a budget.
+        self.assertEqual(
+            formats.STOP_RETURNS_CREDITS_TEXT, "Stop returns the unused credits."
+        )
+        self.assertEqual(
+            formats.do_not_edit_text(False),
+            "Please avoid modifying the board while the job is running. Use Stop "
+            "to make changes.",
+        )
+        self.assertEqual(
+            formats.do_not_edit_text(True),
+            "Please avoid modifying the board while the job is running. Use Stop "
+            "to make changes. Stop returns the unused credits.",
         )
 
 

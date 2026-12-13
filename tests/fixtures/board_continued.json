@@ -1,0 +1,101 @@
+{
+  "_source": "Synthetic until the eqx recording (story 5 step 7, story 14 release gate e): the run of board_paused.json after resume-deployment-stopped continued it at 10:15:00.1234567 for its 685 s left. The continuation entry reserves 0 and carries continuesWorkflowId, as anakin BoardWorkflow.Continue and ReservedTokens write it; the head keeps the 20-credit budget over 1200 s (F-2); ids and names scrubbed. One 20-credit Routing run at 1 credit per minute: it starts at 10:00:00.1234567 and its endsOn is 1200 s later (the spec's AC-3.1 example).",
+  "userId": "scrubbed-user-id",
+  "boardId": "00000000-0000-0000-0000-000000000000",
+  "boardPId": "scrubbed-board-pid",
+  "name": "scrubbed-board-name",
+  "inputType": "Kicad",
+  "type": "Routing",
+  "createdOn": "2026-12-13T09:41:07.1234567+00:00",
+  "layers": 4,
+  "pins": 412,
+  "ratsNest": 183,
+  "totalAirWires": 183,
+  "totalComponents": 96,
+  "isFree": false,
+  "confirmed": true,
+  "boardStatus": "Running",
+  "requiresCredits": true,
+  "awaitsSystemResumeUntil": null,
+  "routingEligibility": {
+    "isValid": true,
+    "reason": null
+  },
+  "placementEligibility": {
+    "isValid": true,
+    "reason": null
+  },
+  "estimate": {
+    "minimumCredits": 12.0,
+    "recommendedBoardCredits": 20.0
+  },
+  "capCredits": 5000.0,
+  "workflow": {
+    "id": "00000000-0000-0000-0000-000000000002",
+    "jobType": "Routing",
+    "status": "Running",
+    "reasonCode": null,
+    "createdOn": "2026-12-13T10:14:51.7654321+00:00",
+    "startedOn": "2026-12-13T10:15:00.1234567+00:00",
+    "completedOn": null,
+    "endsOn": "2026-12-13T10:26:25.1234567+00:00",
+    "creditsReserved": 0.0,
+    "creditsSpent": 0.0,
+    "continuesWorkflowId": "00000000-0000-0000-0000-000000000001",
+    "revisions": [
+      {
+        "revisionNumber": 3,
+        "isConvergenceRevision": false
+      }
+    ]
+  },
+  "workflows": [
+    {
+      "id": "00000000-0000-0000-0000-000000000001",
+      "jobType": "Routing",
+      "status": "Stopped",
+      "reasonCode": "BOARD_STOPPED_BY_DEPLOYMENT",
+      "createdOn": "2026-12-13T09:59:48.4567891+00:00",
+      "startedOn": "2026-12-13T10:00:00.1234567+00:00",
+      "completedOn": "2026-12-13T10:08:35.1234567+00:00",
+      "endsOn": "2026-12-13T10:20:00.1234567+00:00",
+      "creditsReserved": 20.0,
+      "creditsSpent": 20.0,
+      "continuesWorkflowId": null,
+      "revisions": [
+        {
+          "revisionNumber": 0,
+          "isConvergenceRevision": false
+        },
+        {
+          "revisionNumber": 1,
+          "isConvergenceRevision": false
+        },
+        {
+          "revisionNumber": 2,
+          "isConvergenceRevision": false
+        }
+      ]
+    },
+    {
+      "id": "00000000-0000-0000-0000-000000000002",
+      "jobType": "Routing",
+      "status": "Running",
+      "reasonCode": null,
+      "createdOn": "2026-12-13T10:14:51.7654321+00:00",
+      "startedOn": "2026-12-13T10:15:00.1234567+00:00",
+      "completedOn": null,
+      "endsOn": "2026-12-13T10:26:25.1234567+00:00",
+      "creditsReserved": 0.0,
+      "creditsSpent": 0.0,
+      "continuesWorkflowId": "00000000-0000-0000-0000-000000000001",
+      "revisions": [
+        {
+          "revisionNumber": 3,
+          "isConvergenceRevision": false
+        }
+      ]
+    }
+  ],
+  "warnings": []
+}

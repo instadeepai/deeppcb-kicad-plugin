@@ -109,11 +109,18 @@ class SolutionSync:
             f"{self._project_name}_solution_{int(revision_number):04d}.kicad_pcb",
         )
 
-    def set_baseline(self, revision: Optional[Revision]) -> None:
-        """Declare what is already on the canvas. Until this is called nothing
-        may auto-render, so a revision that predates the panel is never loaded
-        over the user's board."""
+    def set_baseline(self, board) -> None:
+        """Declare what is already on the canvas: the board's latest revision.
+        Until this is called nothing may auto-render, so a revision that
+        predates the panel is never loaded over the user's board.
+
+        Seeds the board too, so poll_interval_seconds sees a running board
+        from the first interval. Without it the first tick waits the idle 60
+        s, and the run line does not count down after an open.
+        """
         self._baseline_set = True
+        self._board = board
+        revision = board.get_latest_revision()
         if revision is not None:
             self._handled = revision
 

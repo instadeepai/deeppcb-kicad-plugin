@@ -21,6 +21,7 @@ It integrates directly into KiCad's interface as a dockable panel.
 
 import threading
 import traceback
+from datetime import datetime, timezone
 
 import wx
 import wx.adv
@@ -29,12 +30,9 @@ from typing import Optional
 
 from ..config import BOARDS_URL, APP_VERSION, CREDITS_URL
 from ..custom_widgets import RoundedPanel
-from ..utils import (
-    load_and_render_board,
-    calculate_remaining_time,
-)
+from ..utils import load_and_render_board
 from ..helpers import DeepPCBClient, DeepPCBBoard
-from ..helpers import formats, routing_jobs, run_budget
+from ..helpers import formats, routing_jobs, run_budget, run_card
 from ..helpers.board_read_gate import BoardReadGate, PanelRead
 from ..helpers.contracts import (
     BoardStatusResponse,
@@ -52,6 +50,13 @@ from .dockable_panel import KiCadDockablePanel, get_icon_path, is_dark_theme
 
 # Budget block text wraps here, so every state fits a 380 px wide pane.
 BUDGET_TEXT_WRAP = 340
+
+# The card's line wraps here: the card sits 10 px inside the pane and its
+# rows 10 px inside the card, so 320 px fits a 380 px wide pane.
+CARD_TEXT_WRAP = 320
+
+# The shared button's label for each run_card action; NONE hides the button.
+CARD_BUTTON_LABELS = {run_card.STOP: "Stop", run_card.NEW_JOB: "New Job"}
 
 # An owed estimate read waits this long after the result it was owed behind
 # applies, so Start Routing stays clickable between reads (DEV-12).
@@ -106,7 +111,8 @@ class BoardStatusPanel(KiCadDockablePanel):
         self.client = DeepPCBClient(self.swagger_url, self.api_key)
         self.deeppcb_board: DeepPCBBoard = None
         self._is_closing = False
-        self._rating_prompt_shown = False
+        # When the rating prompt opens on its own (AC-3.10, AC-3.11).
+        self._rating = run_card.RatingGate()
         self._on_panel_closed_callback = on_panel_closed
         self._on_new_board_requested = on_new_board_requested
         self._on_open_chat_requested = on_open_chat_requested
@@ -114,7 +120,6 @@ class BoardStatusPanel(KiCadDockablePanel):
         self._pending_solution_revision: Optional[int] = None
         # None means follow the latest revision.
         self._user_selected_revision: Optional[str] = None
-        self._last_seen_status: Optional[str] = None
         self._last_layout_key = None
         # Panel board reads (open, Refresh, after Start, after Stop, after a
         # key change) run on workers, beside the sync tick; the gate drops an
@@ -266,7 +271,7 @@ class BoardStatusPanel(KiCadDockablePanel):
         self.Layout()
 
     def _build_status_card(self, main_sizer) -> None:
-        """Board status, remaining time, and the Stop / New Job button."""
+        """Board status, the card's line, and the Stop / New Job button."""
         system_bg = wx.SystemSettings.GetColour(wx.SYS_COLOUR_WINDOW)
         panel_bg_color = self._get_adjusted_color(system_bg, 20)
         border_color = self._get_adjusted_color(system_bg, 50)
@@ -283,10 +288,8 @@ class BoardStatusPanel(KiCadDockablePanel):
         status_sizer = wx.BoxSizer(wx.HORIZONTAL)
 
         self.status_label = wx.StaticText(status_panel, label="Board Status:")
-        self.status_label.SetBackgroundColour(panel_bg_color)
 
         self.status_text = wx.StaticText(status_panel, label="Loading...")
-        self.status_text.SetBackgroundColour(panel_bg_color)
         font = self.status_text.GetFont()
         font.SetWeight(wx.FONTWEIGHT_BOLD)
         self.status_text.SetFont(font)
@@ -294,7 +297,6 @@ class BoardStatusPanel(KiCadDockablePanel):
         assets_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "assets")
         loading_gif_path = os.path.join(assets_dir, "logo_loading.gif")
         self.loading_animation = wx.adv.AnimationCtrl(status_panel, wx.ID_ANY)
-        self.loading_animation.SetBackgroundColour(panel_bg_color)
         if os.path.exists(loading_gif_path):
             self.loading_animation.LoadFile(loading_gif_path)
         self.loading_animation.Hide()
@@ -305,20 +307,33 @@ class BoardStatusPanel(KiCadDockablePanel):
             self.loading_animation, 0, wx.ALL | wx.ALIGN_CENTER_VERTICAL, 2
         )
 
-        status_details_sizer = wx.BoxSizer(wx.HORIZONTAL)
+        # The card's one line (run_card.CardState.line) on its own row, so
+        # the Paused line can wrap and the run line never pushes the button
+        # past a 380 px wide pane; the shared button under it.
+        status_details_sizer = wx.BoxSizer(wx.VERTICAL)
 
-        self.remaining_time_label = wx.StaticText(status_panel, label="")
-        self.remaining_time_label.SetBackgroundColour(panel_bg_color)
-        status_details_sizer.Add(self.remaining_time_label, 0, wx.ALL, 5)
+        self.card_line_label = wx.StaticText(status_panel, label="")
+        self.card_line_label.Hide()
+        status_details_sizer.Add(
+            self.card_line_label, 0, wx.LEFT | wx.RIGHT | wx.TOP | wx.CENTER, 5
+        )
 
         self.stop_resume_btn = wx.Button(status_panel, label="Stop")
         self.stop_resume_btn.Bind(wx.EVT_BUTTON, self.on_stop_resume)
-        self.stop_resume_btn.Enable(False)
-        status_details_sizer.Add(self.stop_resume_btn, 0, wx.ALL, 5)
+        # No board read yet: run_card.card_state(None) gives NONE, which
+        # hides the button (PU-2).
+        self.stop_resume_btn.Hide()
+        status_details_sizer.Add(self.stop_resume_btn, 0, wx.ALL | wx.CENTER, 5)
 
         status_panel_sizer.Add(status_sizer, 0, wx.ALL | wx.CENTER, 5)
         status_panel_sizer.Add(status_details_sizer, 0, wx.ALL | wx.CENTER, 5)
         status_panel.SetSizer(status_panel_sizer)
+
+        # The card paints its own colour; a child left on the window colour
+        # shows a box of it in a dark theme. The native button keeps its look.
+        for child in status_panel.GetChildren():
+            if not isinstance(child, wx.Button):
+                child.SetBackgroundColour(panel_bg_color)
 
         main_sizer.Add(status_panel, 0, wx.ALL | wx.EXPAND, 10)
 
@@ -492,16 +507,19 @@ class BoardStatusPanel(KiCadDockablePanel):
 
     def _build_notices(self, main_sizer) -> None:
         """The do-not-edit warning, the current solution, and the pending-solution offer."""
-        self.info_label = wx.StaticText(
-            self,
-            label="Please avoid modifying the board while the job is running. Use Stop to make changes.",
-        )
-        self.info_label.SetForegroundColour(wx.Colour(100, 100, 100))
+        # Its text follows the card (update_stop_resume_button, AC-3.7).
+        self.info_label = wx.StaticText(self, label=formats.DO_NOT_EDIT_TEXT)
+        # The pending solution line's grey in a dark theme, where v1.3.0's
+        # (100, 100, 100) read dim (DEV-27).
+        if is_dark_theme():
+            self.info_label.SetForegroundColour(wx.Colour(180, 180, 180))
+        else:
+            self.info_label.SetForegroundColour(wx.Colour(100, 100, 100))
         font = self.info_label.GetFont()
         font.SetPointSize(font.GetPointSize() - 1)
         font.SetStyle(wx.FONTSTYLE_ITALIC)
         self.info_label.SetFont(font)
-        self.info_label.Wrap(400)
+        self.info_label.Wrap(BUDGET_TEXT_WRAP)
         self.info_label.Hide()
         main_sizer.Add(self.info_label, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 10)
 
@@ -528,7 +546,7 @@ class BoardStatusPanel(KiCadDockablePanel):
         pending_font.SetPointSize(pending_font.GetPointSize() - 1)
         pending_font.SetStyle(wx.FONTSTYLE_ITALIC)
         self.pending_solution_label.SetFont(pending_font)
-        self.pending_solution_label.Wrap(400)
+        self.pending_solution_label.Wrap(BUDGET_TEXT_WRAP)
         self.pending_solution_label.Hide()
         main_sizer.Add(
             self.pending_solution_label, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 10
@@ -650,40 +668,11 @@ class BoardStatusPanel(KiCadDockablePanel):
                     str(r) for r in self.deeppcb_board.get_all_revision_numbers()
                 ]
                 if not self._sync.baseline_set:
-                    self._sync.set_baseline(self.deeppcb_board.get_latest_revision())
-
-                self.status_text.SetLabel(self.deeppcb_board.board_status)
+                    # Seeds the sync's board too, so a running board polls at
+                    # the active rate from the first interval.
+                    self._sync.set_baseline(self.deeppcb_board)
 
                 board_status = self.deeppcb_board.board_status
-                job_type = (
-                    self.deeppcb_board.workflow.job_type
-                    if self.deeppcb_board.workflow
-                    else "Unknown"
-                )
-                self._update_caption(f"DeepPCB - {job_type} ({board_status})")
-
-                # Update remaining time
-                if self.deeppcb_board.board_status == "ReceivingRevisions":
-                    if (
-                        self.deeppcb_board.workflow
-                        and self.deeppcb_board.workflow.started_on
-                    ):
-                        time_result = calculate_remaining_time(
-                            self.deeppcb_board.workflow.started_on,
-                            self.deeppcb_board.workflow.workflow_timeout,
-                        )
-
-                        if time_result["success"]:
-                            self.remaining_time_label.SetLabel(time_result["message"])
-                            self.remaining_time_label.Show(True)
-                        else:
-                            self.remaining_time_label.Show(False)
-                    else:
-                        self.remaining_time_label.Show(False)
-                else:
-                    self.remaining_time_label.Show(False)
-
-                self.remaining_time_label.GetParent().Layout()
                 self.revisions_list.SetItems(revisions_numbers_list)
                 if revisions_numbers_list:
                     self.latest_solution = revisions_numbers_list[-1]
@@ -711,18 +700,11 @@ class BoardStatusPanel(KiCadDockablePanel):
                 self.update_stop_resume_button()
                 self._refresh_budget_block()
 
-                # Only on the transition, not every time a finished board
-                # is opened.
-                if (
-                    board_status in ["Done", "Stopped"]
-                    and self._last_seen_status is not None
-                    and self._last_seen_status != board_status
-                    and not self._rating_prompt_shown
-                ):
-                    self._rating_prompt_shown = True
+                # Only on a transition, not every time a finished board is
+                # opened; held while a deployment pauses the run (AC-3.11).
+                paused = self.deeppcb_board.awaits_system_resume_until is not None
+                if self._rating.update(board_status, paused):
                     wx.CallAfter(self.show_rating_dialog)
-
-                self._last_seen_status = board_status
             else:
                 error_msg = response.error or response.raw_response
                 self.status_text.SetLabel("Unavailable")
@@ -742,53 +724,61 @@ class BoardStatusPanel(KiCadDockablePanel):
         self.update_panel_size()
 
     def update_stop_resume_button(self):
-        """Update routing controls based on board status."""
-        if not self.deeppcb_board:
-            self.stop_resume_btn.Enable(False)
-            self._set_routing_setup_visible(False)
-            return
-
+        """Paint the card from run_card.card_state: the status word and the
+        caption, the card's line, the shared Stop/New Job button and the
+        do-not-edit note; the budget block shows only before a run."""
         board = self.deeppcb_board
+        card = self._card_state()
 
-        if board.is_running() or board.is_starting():
-            self._set_routing_setup_visible(False)
-            self.stop_resume_btn.SetLabel("Stop")
-            self.stop_resume_btn.Enable(True)
-            self.stop_resume_btn.Show()
-            if not self.info_label.IsShown():
-                self.info_label.Show()
-            if not self.loading_animation.IsShown():
-                self.loading_animation.Show()
-                self.loading_animation.Play()
-        elif board.is_finished():
-            self._set_routing_setup_visible(False)
-            self.stop_resume_btn.SetLabel("New Job")
-            self.stop_resume_btn.Enable(True)
-            self.stop_resume_btn.Show()
-            if self.info_label.IsShown():
-                self.info_label.Hide()
-            if self.loading_animation.IsShown():
-                self.loading_animation.Stop()
-                self.loading_animation.Hide()
-        elif board.is_pre_run():
-            self._set_routing_setup_visible(True)
+        if card.status_word is not None:
+            self.status_text.SetLabel(card.status_word)
+            job_type = board.workflow.job_type if board.workflow else "Unknown"
+            self._update_caption(f"DeepPCB - {job_type} ({card.status_word})")
+
+        line = formats.card_line_text(card.line)
+        self._set_text(self.card_line_label, line, wrap=True, width=CARD_TEXT_WRAP)
+        self.card_line_label.Show(bool(line))
+
+        if card.button_action == run_card.NONE:
             self.stop_resume_btn.Hide()
-            if self.info_label.IsShown():
-                self.info_label.Hide()
-            if self.loading_animation.IsShown():
-                self.loading_animation.Stop()
-                self.loading_animation.Hide()
         else:
-            self._set_routing_setup_visible(False)
-            self.stop_resume_btn.Enable(False)
+            self.stop_resume_btn.SetLabel(CARD_BUTTON_LABELS[card.button_action])
+            self.stop_resume_btn.Enable(card.button_enabled)
             self.stop_resume_btn.Show()
-            if self.info_label.IsShown():
-                self.info_label.Hide()
-            if self.loading_animation.IsShown():
-                self.loading_animation.Stop()
-                self.loading_animation.Hide()
+        if card.tooltip is None:
+            self.stop_resume_btn.UnsetToolTip()
+        else:
+            self.stop_resume_btn.SetToolTip(card.tooltip)
 
+        # As v1.3.0: the note and the animation while a run starts or goes,
+        # not while a deployment pauses it.
+        run_going = (
+            board is not None
+            and card.paused_until is None
+            and (board.is_running() or board.is_starting())
+        )
+        self._set_text(
+            self.info_label, formats.do_not_edit_text(card.budget_note), wrap=True
+        )
+        self.info_label.Show(run_going)
+        if run_going and not self.loading_animation.IsShown():
+            self.loading_animation.Show()
+            self.loading_animation.Play()
+        elif not run_going and self.loading_animation.IsShown():
+            self.loading_animation.Stop()
+            self.loading_animation.Hide()
+
+        self._set_routing_setup_visible(board is not None and board.is_pre_run())
+        self.card_line_label.GetParent().Layout()
         self._update_layout()
+
+    def _card_state(self) -> run_card.CardState:
+        """The card for the last applied board read.
+
+        `now` is aware: the server's times are, and a naive datetime raises
+        TypeError against them on every Running read.
+        """
+        return run_card.card_state(self.deeppcb_board, datetime.now(timezone.utc))
 
     def _update_layout(self) -> None:
         """Resize the AUI pane when rows appear or go, or a wrapped line changes.
@@ -801,6 +791,11 @@ class BoardStatusPanel(KiCadDockablePanel):
             self.routing_setup_panel.IsShown(),
             self.stop_resume_btn.IsShown(),
             self.info_label.IsShown(),
+            # The line's wrapped rows, not its text: the run line counts down
+            # on every tick (AC-3.2).
+            self.card_line_label.IsShown(),
+            self.card_line_label.GetLabel().count("\n"),
+            self.info_label.GetLabel(),
             self.pending_solution_label.IsShown(),
             tuple(window.IsShown() for window in self._budget_widgets()),
             self.budget_error_label.GetLabel(),
@@ -819,16 +814,13 @@ class BoardStatusPanel(KiCadDockablePanel):
         self.routing_setup_panel.Show(visible)
 
     def on_stop_resume(self, event):
-        """Handle stop/resume button click."""
-        if not self.deeppcb_board:
-            return
+        """The shared Stop/New Job button.
 
-        board = self.deeppcb_board
-
-        # These must be the same predicates update_stop_resume_button labels
-        # the button from, or the button reads "New Job" (or "Stop") and
-        # silently does nothing.
-        if board.is_running() or board.is_starting():
+        Dispatches on the action that labels the button (run_card.card_state),
+        so the label and the click cannot disagree (challenge I-5).
+        """
+        action = self._card_state().button_action
+        if action == run_card.STOP:
             try:
                 response = self.client.stop_board(self.board_id)
                 if response.success:
@@ -844,7 +836,7 @@ class BoardStatusPanel(KiCadDockablePanel):
                     f"Error stopping board: {str(e)}", "Error", wx.OK | wx.ICON_ERROR
                 )
 
-        elif board.is_finished():
+        elif action == run_card.NEW_JOB:
             self._request_new_board()
 
     def on_upload_again(self, event):
@@ -1042,9 +1034,15 @@ class BoardStatusPanel(KiCadDockablePanel):
         return check
 
     @staticmethod
-    def _set_text(label, text: str, wrap: bool = False, literal: bool = False) -> None:
+    def _set_text(
+        label,
+        text: str,
+        wrap: bool = False,
+        literal: bool = False,
+        width: int = BUDGET_TEXT_WRAP,
+    ) -> None:
         """Relabel only on a change: the tick refreshes the block every few
-        seconds.
+        seconds. With `wrap`, the text wraps at `width`.
 
         literal: show `text` as it is. SetLabel reads "&" as a mnemonic marker
         and drops it, so server text goes through SetLabelText.
@@ -1057,7 +1055,18 @@ class BoardStatusPanel(KiCadDockablePanel):
         else:
             label.SetLabel(text)
         if wrap:
-            label.Wrap(BUDGET_TEXT_WRAP)
+            BoardStatusPanel._wrap(label, width)
+
+    @staticmethod
+    def _wrap(label, width: int) -> None:
+        """Wrap a label's current text at `width`.
+
+        wxWidgets 3.3 (KiCad 10) skips a Wrap to the width the label last
+        wrapped to, even after SetLabel, which leaves the new text on one
+        line; Wrap(-1) clears that width first.
+        """
+        label.Wrap(-1)
+        label.Wrap(width)
 
     def on_start_routing(self, event):
         if self._start_in_progress:
@@ -1299,9 +1308,8 @@ class BoardStatusPanel(KiCadDockablePanel):
     def _on_sync_render(self, revision, download_result) -> None:
         """SolutionSync's render callback.
 
-        During a start the newest one waits for _on_start_done: a render
-        under the progress dialog could open load_and_render_board's own
-        error modal.
+        During a start the newest one waits for _on_start_done, so nothing
+        changes the open board under the progress dialog (R-8).
         """
         if self._is_gone():
             return
@@ -1345,8 +1353,9 @@ class BoardStatusPanel(KiCadDockablePanel):
     ) -> None:
         """Report a failed render once, and never auto-retry that revision.
 
-        load_and_render_board opens its own modal on failure, so retrying it
-        every tick would be a dialog every few seconds.
+        Render Solution reports it in a modal. A background render opens none
+        (NFH-3): the pending solution line offers the revision instead, and a
+        retry on every tick would fail the same way.
         """
         if report_errors:
             wx.MessageBox(message, "Render Error", wx.OK | wx.ICON_ERROR)
@@ -1376,7 +1385,7 @@ class BoardStatusPanel(KiCadDockablePanel):
             f"Solution {revision_number} is ready - use Render Solution under "
             "Advanced Settings to load it onto this board."
         )
-        self.pending_solution_label.Wrap(400)
+        self._wrap(self.pending_solution_label, BUDGET_TEXT_WRAP)
         self.pending_solution_label.Show()
         self.Layout()
         self.update_panel_size()

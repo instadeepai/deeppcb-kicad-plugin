@@ -127,23 +127,35 @@ class Revision:
 
 @dataclass
 class Workflow:
+    """One entry of the board's workflows: a run, or the part of a run a
+    deployment continued."""
+
     job_type: str
-    started_on: Optional[str]
-    workflow_timeout: Optional[int]
+    # Both None until the server reports the run's start (AC-3.4).
+    started_on: Optional[datetime] = None
+    # When the run's time runs out: its start plus the seconds its budget buys.
+    ends_on: Optional[datetime] = None
     revisions: List[Revision] = field(default_factory=list)
     # The credits the run reserved from the balance when it started: its
-    # budget. 0 for a run that reserved nothing (free, admin); None when the
-    # entry carries no number.
+    # budget. 0 for a run that reserved nothing (free, admin) and for a
+    # continuation, whose head holds the budget; None when the entry carries
+    # no number.
     credits_reserved: Optional[Decimal] = None
+    id: Optional[str] = None
+    # On the entry a deployment adds when it continues a run, the id of the
+    # entry it continues; None on every other entry.
+    continues_workflow_id: Optional[str] = None
 
     @staticmethod
     def from_dict(data: dict) -> "Workflow":
         return Workflow(
             job_type=data.get("jobType", ""),
-            started_on=data.get("startedOn"),
-            workflow_timeout=data.get("workflowTimeOut"),
+            started_on=parse_server_time(data.get("startedOn")),
+            ends_on=parse_server_time(data.get("endsOn")),
             revisions=[Revision.from_dict(r) for r in data.get("revisions", [])],
             credits_reserved=to_credits(data.get("creditsReserved")),
+            id=data.get("id"),
+            continues_workflow_id=data.get("continuesWorkflowId"),
         )
 
 
@@ -198,6 +210,10 @@ RUNNING_STATES = ("Running", "ReceivingRevisions")
 ACTIVE_STATES = RUNNING_STATES + STARTING_STATES
 # StopFailed behaves like Stopped: New Job, no Stop (FR-7, AC-3.10).
 TERMINAL_STATES = ("Stopped", "StopFailed", "Failed", "Done")
+# A Stop the server took, until the run ends (AC-3.9).
+STOPPING_STATES = ("StopRequested",)
+# The fast poll keys on these; auto-render and Stop stay on ACTIVE_STATES.
+FAST_POLL_STATES = ACTIVE_STATES + STOPPING_STATES
 
 
 @dataclass
@@ -212,6 +228,10 @@ class DeepPCBBoard:
     workflows: List[Workflow]
     raw: dict
     routing_eligibility: RoutingEligibility = field(default_factory=RoutingEligibility)
+    # Set while a deployment paused the run, until the server continues it or
+    # gives its credits back; the server's clock turns it null at that
+    # deadline (AC-3.11). A paused run reads Stopped.
+    awaits_system_resume_until: Optional[datetime] = None
 
     @staticmethod
     def from_dict(data: dict) -> "DeepPCBBoard":
@@ -228,7 +248,33 @@ class DeepPCBBoard:
             routing_eligibility=RoutingEligibility.from_dict(
                 data.get("routingEligibility")
             ),
+            awaits_system_resume_until=parse_server_time(
+                data.get("awaitsSystemResumeUntil")
+            ),
         )
+
+    def newest_workflow(self) -> Optional[Workflow]:
+        """The newest entry: the last one, as the server orders them by
+        creation."""
+        return self.workflows[-1] if self.workflows else None
+
+    def budget_workflow(self) -> Optional[Workflow]:
+        """The entry that holds the newest run's budget: the head of its
+        continuesWorkflowId chain (F-2).
+
+        Never workflows[0]: a board can hold earlier runs, and a continuation
+        reserves 0. None when the board has no entry, or the chain names an
+        entry the board does not hold or loops.
+        """
+        entry = self.newest_workflow()
+        by_id = {w.id: w for w in self.workflows if w.id is not None}
+        # Each step moves to another entry, so a chain longer than the list
+        # loops.
+        for _ in range(len(self.workflows)):
+            if entry is None or entry.continues_workflow_id is None:
+                return entry
+            entry = by_id.get(entry.continues_workflow_id)
+        return None
 
     def is_pre_run(self) -> bool:
         return self.board_status in PRE_RUN_STATES
