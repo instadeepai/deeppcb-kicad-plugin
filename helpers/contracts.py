@@ -223,7 +223,8 @@ class DeepPCBBoard:
     board_status: str
     board_pid: str
     requires_credits: bool
-    # Both None until the board check ends (FR-1).
+    # Both None until the board check ends, and on a board with no airwires
+    # (FR-1, DEV-28).
     estimate: Optional[BoardEstimate]
     cap_credits: Optional[Decimal]
     workflow: Optional[Workflow]
@@ -234,6 +235,8 @@ class DeepPCBBoard:
     # gives its credits back; the server's clock turns it null at that
     # deadline (AC-3.11). A paused run reads Stopped.
     awaits_system_resume_until: Optional[datetime] = None
+    # The board's airwires, routed or not; None when the read has no number.
+    total_air_wires: Optional[int] = None
 
     @staticmethod
     def from_dict(data: dict) -> "DeepPCBBoard":
@@ -253,6 +256,7 @@ class DeepPCBBoard:
             awaits_system_resume_until=parse_server_time(
                 data.get("awaitsSystemResumeUntil")
             ),
+            total_air_wires=data.get("totalAirWires"),
         )
 
     def newest_workflow(self) -> Optional[Workflow]:
@@ -331,6 +335,12 @@ class RunEstimate:
 
     is_free: bool
     balance_in_credits: Optional[Decimal]
+    # The run estimate's own numbers, read only for a board with no airwires
+    # (DEV-28). The server sends the first two null for a free board's first
+    # run and a starter board.
+    minimum_credits: Optional[Decimal] = None
+    recommended_board_credits: Optional[Decimal] = None
+    cap_credits: Optional[Decimal] = None
 
     @staticmethod
     def from_dict(data: Any) -> Optional["RunEstimate"]:
@@ -343,7 +353,13 @@ class RunEstimate:
         balance = to_credits(data.get("balanceInCredits"))
         if not data["isFree"] and balance is None:
             return None
-        return RunEstimate(is_free=data["isFree"], balance_in_credits=balance)
+        return RunEstimate(
+            is_free=data["isFree"],
+            balance_in_credits=balance,
+            minimum_credits=to_credits(data.get("minimumCredits")),
+            recommended_board_credits=to_credits(data.get("recommendedBoardCredits")),
+            cap_credits=to_credits(data.get("capCredits")),
+        )
 
 
 @dataclass

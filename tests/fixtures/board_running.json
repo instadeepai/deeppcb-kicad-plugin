@@ -1,11 +1,11 @@
 {
-  "_source": "Synthetic until the eqx recording (DEV-25): a Running board read built from anakin BoardWithRevisionsDto and BoardWorkflowDto on APC-2681, not recorded on eqx; ids and names scrubbed. One 20-credit Routing run at 1 credit per minute: it starts at 10:00:00.1234567 and its endsOn is 1200 s later (the spec's AC-3.1 example).",
+  "_source": "Synthetic until the eqx recording (DEV-25): a Running board read built from anakin BoardWithRevisionsDto and BoardWorkflowDto on APC-2681, not recorded on eqx; ids and names scrubbed. One 20-credit Routing run at 1 credit per minute: it starts at 10:00:00.1234567 and its endsOn is 1200 s later (the spec's AC-3.1 example). No awaitsSystemResumeUntil key: the g7 deployment on eqx omits it, and free-signup-credits adds it (null outside a pause).",
   "userId": "scrubbed-user-id",
   "boardId": "00000000-0000-0000-0000-000000000000",
   "boardPId": "scrubbed-board-pid",
   "name": "scrubbed-board-name",
   "inputType": "Kicad",
-  "type": "Routing",
+  "type": "Standard",
   "createdOn": "2026-12-13T09:41:07.1234567+00:00",
   "layers": 4,
   "pins": 412,
@@ -16,7 +16,6 @@
   "confirmed": true,
   "boardStatus": "Running",
   "requiresCredits": true,
-  "awaitsSystemResumeUntil": null,
   "routingEligibility": {
     "isValid": true,
     "reason": null

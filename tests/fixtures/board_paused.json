@@ -1,11 +1,11 @@
 {
-  "_source": "Synthetic until the eqx recording (story 5 step 7, story 14 release gate e): the run of board_running.json after a deployment drain stopped it at 10:08:35.1234567. The board reads Stopped, its entry Stopped with reasonCode BOARD_STOPPED_BY_DEPLOYMENT, and awaitsSystemResumeUntil is the stop plus DeploymentDrain.SweepWindow (2 hours), as anakin Board.AwaitsSystemResumeUntil writes it; ids and names scrubbed. One 20-credit Routing run at 1 credit per minute: it starts at 10:00:00.1234567 and its endsOn is 1200 s later (the spec's AC-3.1 example).",
+  "_source": "Synthetic until the eqx recording (story 5 step 7, story 14 release gate e): the run of board_running.json after a deployment drain stopped it at 10:08:35.1234567. The board reads Stopped, its entry Stopped with reasonCode BOARD_STOPPED_BY_DEPLOYMENT, and awaitsSystemResumeUntil is the stop plus DeploymentDrain.SweepWindow (2 hours), as anakin Board.AwaitsSystemResumeUntil writes it; ids and names scrubbed. One 20-credit Routing run at 1 credit per minute: it starts at 10:00:00.1234567 and its endsOn is 1200 s later (the spec's AC-3.1 example). awaitsSystemResumeUntil stays because this read tests the pause: the g7 deployment on eqx (APC-2681-g7-switch-day-revenue) omits the key, and APC-2681-free-signup-credits adds it (fc9aec329f), so this read can be recorded only on a deployment of free-signup-credits.",
   "userId": "scrubbed-user-id",
   "boardId": "00000000-0000-0000-0000-000000000000",
   "boardPId": "scrubbed-board-pid",
   "name": "scrubbed-board-name",
   "inputType": "Kicad",
-  "type": "Routing",
+  "type": "Standard",
   "createdOn": "2026-12-13T09:41:07.1234567+00:00",
   "layers": 4,
   "pins": 412,

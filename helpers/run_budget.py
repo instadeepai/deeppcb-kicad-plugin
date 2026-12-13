@@ -70,15 +70,29 @@ def budget_numbers(board: Any, estimate: Any) -> Optional[BudgetNumbers]:
     `cap_credits` stay None until the board check ends; `estimate` is the run
     estimate (contracts.RunEstimate), which supplies the balance and whether
     the run is free. None means the block shows its loading state.
+
+    A board read with 0 airwires has no estimate or cap even after the check.
+    The run estimate prices that board from its floors, as the web app does,
+    so its numbers stand in (DEV-28).
     """
     if board is None or estimate is None:
         return None
-    if board.estimate is None or board.cap_credits is None:
+    if board.estimate is not None and board.cap_credits is not None:
+        source, cap = board.estimate, board.cap_credits
+    elif board.total_air_wires == 0:
+        source, cap = estimate, estimate.cap_credits
+    else:
+        return None
+    if (
+        source.minimum_credits is None
+        or source.recommended_board_credits is None
+        or cap is None
+    ):
         return None
     return BudgetNumbers(
-        minimum=board.estimate.minimum_credits,
-        recommended=board.estimate.recommended_board_credits,
-        cap=board.cap_credits,
+        minimum=source.minimum_credits,
+        recommended=source.recommended_board_credits,
+        cap=cap,
         balance=estimate.balance_in_credits,
         is_free=estimate.is_free,
     )

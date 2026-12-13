@@ -134,6 +134,52 @@ class BudgetNumbersTest(unittest.TestCase):
         self.assertTrue(free.is_free)
         self.assertIsNone(free.balance)
 
+    def test_board_with_no_airwires_priced_by_run_estimate(self):
+        # DEV-28 (eqx X-7): a board read with 0 airwires has no estimate or
+        # cap after its check. The run estimate prices it from its floors
+        # (anakin's defaults: 5 and 15 credits), as the web app does, so the
+        # block leaves its loading state and Start enables.
+        no_airwires = board(
+            '{"boardStatus": "Pending", "totalAirWires": 0,'
+            ' "estimate": null, "capCredits": null}'
+        )
+        floors = estimate(
+            '{"minimumCredits": 5.0, "recommendedBoardCredits": 15.0,'
+            ' "capCredits": 5000.0, "isFree": false, "balanceInCredits": 44.996}'
+        )
+        result = run_budget.budget_numbers(no_airwires, floors)
+        self.assertEqual(
+            result,
+            run_budget.BudgetNumbers(
+                minimum=Decimal("5.0"),
+                recommended=Decimal("15.0"),
+                cap=Decimal("5000.0"),
+                balance=Decimal("44.996"),
+                is_free=False,
+            ),
+        )
+        view = loaded_view(floors)
+        mode = run_budget.block_mode(no_airwires, result, view)
+        self.assertEqual(mode, run_budget.FIELD)
+        check = run_budget.check_budget(
+            result, view, run_budget.BudgetFieldState(), "", False, mode
+        )
+        self.assertEqual((check.write, check.credits, check.start), ("15", 15, True))
+        # A run estimate with no numbers (a free board's first run) still
+        # loads, and so does a board read with airwires and no estimate.
+        self.assertIsNone(
+            run_budget.budget_numbers(no_airwires, estimate(FREE_ESTIMATE))
+        )
+        self.assertIsNone(
+            run_budget.budget_numbers(
+                board(
+                    '{"boardStatus": "Pending", "totalAirWires": 183,'
+                    ' "estimate": null, "capCredits": null}'
+                ),
+                floors,
+            )
+        )
+
 
 class DefaultBudgetTest(unittest.TestCase):
     def test_min_of_recommended_and_cap(self):
