@@ -28,12 +28,15 @@ def utc(*args) -> datetime:
 class ParseServerTimeTest(unittest.TestCase):
     def test_fraction_digits(self):
         # FR-6: server timestamps parse with any number of fractional-second
-        # digits; .NET writes 0 to 7, fromisoformat before 3.11 takes 3 or 6.
+        # digits; .NET writes 0 to 7, fromisoformat before 3.11 takes 3 or 6,
+        # and 10 or more parse too.
         cases = {
             "2026-11-28T20:19:00Z": utc(2026, 11, 28, 20, 19, 0),
             "2026-11-28T20:19:00.1234567Z": utc(2026, 11, 28, 20, 19, 0, 123456),
             "2026-11-28T20:19:00.12Z": utc(2026, 11, 28, 20, 19, 0, 120000),
             "2026-11-28T20:19:00.123456789+01:00": utc(2026, 11, 28, 19, 19, 0, 123456),
+            "2026-11-28T20:19:00.1234567890Z": utc(2026, 11, 28, 20, 19, 0, 123456),
+            "2026-11-28T20:19:00.123456789012Z": utc(2026, 11, 28, 20, 19, 0, 123456),
             "2026-11-28T20:19:00.5": utc(2026, 11, 28, 20, 19, 0, 500000),
         }
         for text, expected in cases.items():

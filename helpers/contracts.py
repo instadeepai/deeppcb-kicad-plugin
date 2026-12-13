@@ -66,10 +66,11 @@ def to_credits(value: Any) -> Optional[Decimal]:
 
 
 # .NET writes 0 to 7 fraction digits, and datetime.fromisoformat before
-# Python 3.11 accepts only 3 or 6, so the fraction is normalised here.
+# Python 3.11 accepts only 3 or 6, so the fraction is normalised here. Any
+# number of digits parses (FR-6); past the sixth they are cut.
 _SERVER_TIME = re.compile(
     r"(?P<base>\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2})"
-    r"(?:\.(?P<fraction>\d{1,9}))?"
+    r"(?:\.(?P<fraction>\d+))?"
     r"(?P<zone>Z|[+-]\d{2}:\d{2})?"
 )
 
@@ -77,8 +78,8 @@ _SERVER_TIME = re.compile(
 def parse_server_time(text: Optional[str]) -> Optional[datetime]:
     """A server timestamp as an aware UTC datetime, or None if absent or bad.
 
-    Accepts "Z", 0 to 9 fraction digits (cut or padded to 6) and an offset;
-    a timestamp with no zone is UTC.
+    Accepts "Z", any number of fraction digits (cut or padded to 6) and an
+    offset; a timestamp with no zone is UTC.
     """
     if not isinstance(text, str):
         return None

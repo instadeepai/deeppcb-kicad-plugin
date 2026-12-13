@@ -24,6 +24,7 @@ import threading
 import time
 from typing import Callable, Optional
 
+from .board_read_gate import next_read_stamp
 from .contracts import ACTIVE_STATES, Revision
 
 ACTIVE_POLL_INTERVAL_SECONDS = 5
@@ -41,7 +42,10 @@ def _never_cancelled() -> bool:
 class SolutionSync:
     """Polls board status and decides what to do with a new revision.
 
-    on_status(response)              every successful poll
+    on_status(response, stamp)       every successful poll; `stamp` comes
+                                     from next_read_stamp() as the read went
+                                     out, so the caller can drop an answer
+                                     older than one it already applied
     on_render(revision, download)    a new revision that may be loaded now
     on_solution_available(revision)  a new revision the caller should offer
                                      instead of loading unasked
@@ -53,7 +57,7 @@ class SolutionSync:
         board_id: str,
         project_name: str,
         project_directory: str,
-        on_status: Callable[[object], None],
+        on_status: Callable[[object, int], None],
         on_render: Callable[[int, dict], None],
         on_solution_available: Callable[[int], None],
         ui_sink: Callable[..., None],
@@ -173,6 +177,7 @@ class SolutionSync:
 
     def tick(self) -> None:
         try:
+            stamp = next_read_stamp()
             response = self._client.check_board_status(self._board_id)
             if not (response.success and response.board):
                 # Nothing else reports it: the panel is never called.
@@ -182,7 +187,14 @@ class SolutionSync:
             latest = self._board.get_latest_revision()
 
             with self._claim:
-                is_new = latest is not None and latest.is_new_since(self._handled)
+                # With no baseline nothing says what is on the canvas: this
+                # answer seeds the baseline through on_status, as a panel read
+                # would, and is never offered.
+                is_new = (
+                    latest is not None
+                    and self._baseline_set
+                    and latest.is_new_since(self._handled)
+                )
                 should_render = is_new and self.auto_render_allowed()
                 if should_render:
                     # Claim it here, on the thread that decided. Waiting for
@@ -198,7 +210,7 @@ class SolutionSync:
             if self._is_cancelled():
                 return
 
-            self._ui_sink(self._on_status, response)
+            self._ui_sink(self._on_status, response, stamp)
             if is_new and not should_render:
                 self._ui_sink(self._on_solution_available, latest.revision_number)
             elif should_render and download_result and download_result.get("success"):

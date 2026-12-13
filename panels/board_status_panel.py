@@ -35,6 +35,7 @@ from ..utils import (
 )
 from ..helpers import DeepPCBClient, DeepPCBBoard
 from ..helpers import routing_jobs
+from ..helpers.board_read_gate import BoardReadGate, PanelRead
 from ..helpers.contracts import (
     ACTIVE_STATES,
     PRE_RUN_STATES,
@@ -91,18 +92,15 @@ class BoardStatusPanel(KiCadDockablePanel):
         self._last_seen_status: Optional[str] = None
         self._last_layout_key = None
         # Panel board reads (open, Refresh, after Start, after Stop, after a
-        # key change) run on workers; each takes a number, and an answer older
-        # than the newest one applied is dropped.
-        self._read_seq = 0
-        self._applied_read_seq = 0
-        self._reads_in_flight = 0
-        self._first_read_landed = False
+        # key change) run on workers, beside the sync tick; the gate drops an
+        # answer older than the newest one applied, or read with an old key.
+        self._reads = BoardReadGate()
         self._sync = SolutionSync(
             self.client,
             board_id,
             project_name,
             project_directory,
-            on_status=self.load_board_status,
+            on_status=self._on_tick_read,
             on_render=self._render_revision,
             on_solution_available=self._offer_solution,
             ui_sink=wx.CallAfter,
@@ -116,7 +114,7 @@ class BoardStatusPanel(KiCadDockablePanel):
         self._update_caption(f"DeepPCB Status (v{APP_VERSION})")
 
         # The card shows "Loading..." until this answer lands. The sync starts
-        # from its callback, so no tick runs before the baseline is set.
+        # once an answer applies, so no tick runs before the baseline is set.
         self._request_board_read()
 
     def _request_board_read(self, report_errors=False) -> None:
@@ -126,11 +124,8 @@ class BoardStatusPanel(KiCadDockablePanel):
         request timeout.
         """
         client = self.client
-        api_key = client.api_key
         board_id = self.board_id
-        self._read_seq += 1
-        seq = self._read_seq
-        self._reads_in_flight += 1
+        read = self._reads.begin(client.api_key, report_errors)
 
         def _worker():
             response = BoardStatusResponse(status=0, success=False)
@@ -142,24 +137,28 @@ class BoardStatusPanel(KiCadDockablePanel):
                 response = BoardStatusResponse(status=0, success=False, error=str(e))
             finally:
                 # Always posted, so the in-flight count never outlives a crash.
-                wx.CallAfter(self._on_board_read, seq, api_key, response, report_errors)
+                wx.CallAfter(self._on_board_read, read, response)
 
         threading.Thread(target=_worker, daemon=True).start()
 
-    def _on_board_read(self, seq, api_key, response, report_errors) -> None:
-        self._reads_in_flight -= 1
+    def _on_board_read(self, read: PanelRead, response) -> None:
+        # First, so the in-flight count drops for a closed panel too.
+        apply, report = self._reads.finish(read, self.client.api_key)
+        if self._is_closing or not apply:
+            return
+        self.load_board_status(response, report)
+        # Idempotent. Started from an applied answer rather than in __init__,
+        # so no tick weighs revisions before a panel read could set the
+        # baseline. A failed answer applies too, so a panel opened offline
+        # still polls.
+        self._sync.start()
+
+    def _on_tick_read(self, response, stamp: int) -> None:
+        """A sync tick's answer: dropped when a newer read already applied."""
         if self._is_closing:
             return
-        self._first_read_landed = True
-        # A read made with an old key, or overtaken by a newer read that has
-        # already been applied, must not repaint the card.
-        if api_key == self.client.api_key and seq > self._applied_read_seq:
-            self._applied_read_seq = seq
-            self.load_board_status(response, report_errors)
-        # Idempotent. Started here rather than in __init__, so no tick weighs
-        # revisions before a panel read could set the baseline, and a panel
-        # opened offline still polls.
-        self._sync.start()
+        if self._reads.accept_tick(stamp):
+            self.load_board_status(response)
 
     def _update_caption(self, caption):
         """Update the panel caption in KiCad's AUI."""
@@ -769,8 +768,10 @@ class BoardStatusPanel(KiCadDockablePanel):
 
     def on_refresh(self, event):
         # On a dead network each read holds until its timeout, and every
-        # extra click would queue one more error modal behind it.
-        if self._reads_in_flight:
+        # extra click would queue one more error modal behind it. The click
+        # still counts: the read in flight reports its failure once.
+        if self._reads.in_flight:
+            self._reads.owe_report()
             return
         self._request_board_read(report_errors=True)
 
@@ -910,10 +911,10 @@ class BoardStatusPanel(KiCadDockablePanel):
             return
 
         self._sync.bump_window()
-        # Before the first panel read lands there is no baseline, and a tick
-        # would offer the revision already on the canvas as a new solution.
-        # That read starts the sync itself.
-        if not self._first_read_landed:
+        # Before a panel read's answer applies there is no baseline, and a
+        # tick would offer the revision already on the canvas as a new
+        # solution. That answer starts the sync itself.
+        if not self._reads.first_applied:
             return
         self._sync.tick_now()
         self._sync.start()
