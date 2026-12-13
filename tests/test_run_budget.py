@@ -13,12 +13,15 @@
 # limitations under the License.
 
 import unittest
+from dataclasses import fields
 from decimal import Decimal
 
-from module_loader import load
+from module_loader import REPO_ROOT, load
 
 contracts = load("helpers/contracts.py", "contracts")
 run_budget = load("helpers/run_budget.py", "run_budget")
+
+INELIGIBLE_FIXTURE = REPO_ROOT / "tests" / "fixtures" / "board_pending_ineligible.json"
 
 PENDING_BOARD = (
     '{"boardStatus": "Pending", "boardPId": "p1",'
@@ -58,6 +61,38 @@ def loaded_view(held=None):
     view.on_begin()
     view.on_result(held or estimate())
     return view
+
+
+def loading_view():
+    """A first estimate read in flight: nothing held."""
+    view = run_budget.EstimateView()
+    view.on_begin()
+    return view
+
+
+def failed_view(failure=run_budget.FAILED):
+    """A first estimate read that failed: nothing held."""
+    view = run_budget.EstimateView()
+    view.on_begin()
+    view.on_failure(failure)
+    return view
+
+
+def ineligible_board():
+    """The recorded Pending board the server cannot route (AC-1.13)."""
+    return board(INELIGIBLE_FIXTURE.read_text(encoding="utf-8"))
+
+
+def too_large():
+    """AC-1.6: a minimum of 5001 against a cap of 5000."""
+    return numbers(recommended="6000", minimum="5001", cap="5000")
+
+
+def layout(**shown):
+    """A BudgetView with the named rows shown and every other row hidden."""
+    flags = {flag.name: False for flag in fields(run_budget.BudgetView)}
+    flags.update(shown)
+    return run_budget.BudgetView(**flags)
 
 
 class BudgetNumbersTest(unittest.TestCase):
@@ -170,11 +205,18 @@ class BudgetFieldStateTest(unittest.TestCase):
         view = loaded_view()
         state.on_status("Pending")
         state.on_user_text("30")
-        kept = run_budget.check_budget(numbers(), view, state, "30", False)
+        kept = run_budget.check_budget(
+            numbers(), view, state, "30", False, run_budget.FIELD
+        )
         self.assertEqual(kept, run_budget.BudgetCheck(None, 30, None, True))
         state.on_status("Pending")
         moved = run_budget.check_budget(
-            numbers(recommended="50", minimum="35"), view, state, "30", False
+            numbers(recommended="50", minimum="35"),
+            view,
+            state,
+            "30",
+            False,
+            run_budget.FIELD,
         )
         self.assertEqual(
             moved, run_budget.BudgetCheck(None, None, run_budget.OUT_OF_RANGE, False)
@@ -319,9 +361,13 @@ class EstimateViewTest(unittest.TestCase):
         self.assertIs(view.estimate, held)
         self.assertTrue(view.fetching)
         self.assertFalse(view.failed)
-        self.assertFalse(run_budget.start_enabled(numbers(), view, True, False))
+        self.assertFalse(
+            run_budget.start_enabled(numbers(), view, True, False, run_budget.FIELD)
+        )
         view.on_result(held)
-        self.assertTrue(run_budget.start_enabled(numbers(), view, True, False))
+        self.assertTrue(
+            run_budget.start_enabled(numbers(), view, True, False, run_budget.FIELD)
+        )
 
     def test_failed_reread_keeps_field_with_retry(self):
         # AC-1.8 (challenge I-2): a failed re-read keeps the held estimate,
@@ -392,23 +438,277 @@ class StartEnabledTest(unittest.TestCase):
         # AC-1.11: enabled only with numbers, a loaded estimate that is not
         # re-reading or failed, no start in progress, and a valid budget.
         view = loaded_view()
-        self.assertTrue(run_budget.start_enabled(numbers(), view, True, False))
-        self.assertFalse(run_budget.start_enabled(numbers(), view, False, False))
-        self.assertFalse(run_budget.start_enabled(numbers(), view, True, True))
-        self.assertFalse(run_budget.start_enabled(None, view, True, False))
-        view.on_begin()
-        self.assertFalse(run_budget.start_enabled(numbers(), view, True, False))
-        view.on_failure(run_budget.FAILED)
-        self.assertFalse(run_budget.start_enabled(numbers(), view, True, False))
+        self.assertTrue(
+            run_budget.start_enabled(numbers(), view, True, False, run_budget.FIELD)
+        )
         self.assertFalse(
-            run_budget.start_enabled(numbers(), run_budget.EstimateView(), True, False)
+            run_budget.start_enabled(numbers(), view, False, False, run_budget.FIELD)
+        )
+        self.assertFalse(
+            run_budget.start_enabled(numbers(), view, True, True, run_budget.FIELD)
+        )
+        self.assertFalse(
+            run_budget.start_enabled(None, view, True, False, run_budget.FIELD)
+        )
+        view.on_begin()
+        self.assertFalse(
+            run_budget.start_enabled(numbers(), view, True, False, run_budget.FIELD)
+        )
+        view.on_failure(run_budget.FAILED)
+        self.assertFalse(
+            run_budget.start_enabled(numbers(), view, True, False, run_budget.FIELD)
+        )
+        self.assertFalse(
+            run_budget.start_enabled(
+                numbers(), run_budget.EstimateView(), True, False, run_budget.FIELD
+            )
         )
 
     def test_free_run_ignores_the_field(self):
         # AC-1.11, FR-2: a free run starts with no budget to validate.
         view = loaded_view(estimate(FREE_ESTIMATE))
         self.assertTrue(
-            run_budget.start_enabled(numbers(is_free=True), view, False, False)
+            run_budget.start_enabled(
+                numbers(is_free=True), view, False, False, run_budget.FREE
+            )
+        )
+
+    def test_free_and_blocked_modes(self):
+        # AC-1.11, AC-1.6, AC-1.7, AC-1.13: FREE starts whatever the field
+        # holds; INELIGIBLE and TOO_LARGE never start, a valid budget and a
+        # loaded estimate included; FREE still waits for a loaded estimate
+        # and a start in progress.
+        view = loaded_view()
+        free = loaded_view(estimate(FREE_ESTIMATE))
+        cases = (
+            (numbers(is_free=True), free, False, False, run_budget.FREE, True),
+            (numbers(is_free=True), free, True, False, run_budget.FREE, True),
+            (numbers(is_free=True), free, False, True, run_budget.FREE, False),
+            (numbers(), view, True, False, run_budget.INELIGIBLE, False),
+            (numbers(is_free=True), free, True, False, run_budget.INELIGIBLE, False),
+            (too_large(), view, True, False, run_budget.TOO_LARGE, False),
+            (numbers(), view, True, False, run_budget.LOADING, False),
+            (numbers(), view, True, False, run_budget.KEY_REFUSED, False),
+            (numbers(), view, True, False, run_budget.FAILED, False),
+        )
+        for held, estimate_view, valid, starting, mode, expected in cases:
+            with self.subTest(mode=mode, valid=valid, starting=starting):
+                self.assertEqual(
+                    run_budget.start_enabled(
+                        held, estimate_view, valid, starting, mode
+                    ),
+                    expected,
+                )
+        rereading = loaded_view(estimate(FREE_ESTIMATE))
+        rereading.on_begin()
+        self.assertFalse(
+            run_budget.start_enabled(
+                numbers(is_free=True), rereading, False, False, run_budget.FREE
+            )
+        )
+
+
+class BlockModeTest(unittest.TestCase):
+    def test_precedence(self):
+        # AC-1.6, AC-1.7, AC-1.8, AC-1.11, AC-1.13: INELIGIBLE, LOADING,
+        # KEY_REFUSED, FAILED, FREE, TOO_LARGE, FIELD; the first that holds
+        # wins.
+        free = numbers(is_free=True)
+        retry_in_flight = failed_view()
+        retry_in_flight.on_begin()
+        cases = (
+            # The recorded cannot-route board beats every other state.
+            ("ineligible, field", ineligible_board(), numbers(), loaded_view()),
+            ("ineligible, free", ineligible_board(), free, loaded_view()),
+            ("ineligible, too large", ineligible_board(), too_large(), loaded_view()),
+            (
+                "ineligible, loading",
+                ineligible_board(),
+                None,
+                run_budget.EstimateView(),
+            ),
+            ("ineligible, failed", ineligible_board(), None, failed_view()),
+            # Nothing held for the key.
+            ("no board read", None, None, run_budget.EstimateView()),
+            ("first read", board(), None, run_budget.EstimateView()),
+            ("first read in flight", board(), None, loading_view()),
+            ("Retry in flight", board(), None, retry_in_flight),
+            ("refused", board(), None, failed_view(run_budget.KEY_REFUSED)),
+            ("failed", board(), None, failed_view()),
+            # Held: free beats too large, too large beats the field.
+            ("free", board(), free, loaded_view()),
+            (
+                "free above the cap",
+                board(),
+                numbers(minimum="5001", cap="5000", is_free=True),
+                loaded_view(),
+            ),
+            ("too large", board(), too_large(), loaded_view()),
+            ("field", board(), numbers(), loaded_view()),
+            ("held, no board numbers", board(), None, loaded_view()),
+        )
+        expected = {
+            "ineligible, field": run_budget.INELIGIBLE,
+            "ineligible, free": run_budget.INELIGIBLE,
+            "ineligible, too large": run_budget.INELIGIBLE,
+            "ineligible, loading": run_budget.INELIGIBLE,
+            "ineligible, failed": run_budget.INELIGIBLE,
+            "no board read": run_budget.LOADING,
+            "first read": run_budget.LOADING,
+            "first read in flight": run_budget.LOADING,
+            "Retry in flight": run_budget.LOADING,
+            "refused": run_budget.KEY_REFUSED,
+            "failed": run_budget.FAILED,
+            "free": run_budget.FREE,
+            "free above the cap": run_budget.FREE,
+            "too large": run_budget.TOO_LARGE,
+            "field": run_budget.FIELD,
+            "held, no board numbers": run_budget.LOADING,
+        }
+        for name, read, held, view in cases:
+            with self.subTest(case=name):
+                self.assertEqual(
+                    run_budget.block_mode(read, held, view), expected[name]
+                )
+
+    def test_reread_keeps_the_held_mode(self):
+        # AC-1.8 (challenge I-2): a re-read or a failed re-read keeps the
+        # held mode; the failure line and Retry come from budget_view.
+        for held, mode in (
+            (numbers(), run_budget.FIELD),
+            (numbers(is_free=True), run_budget.FREE),
+            (too_large(), run_budget.TOO_LARGE),
+        ):
+            with self.subTest(mode=mode):
+                view = loaded_view()
+                view.on_begin()
+                self.assertEqual(run_budget.block_mode(board(), held, view), mode)
+                view.on_failure(run_budget.FAILED)
+                self.assertEqual(run_budget.block_mode(board(), held, view), mode)
+                view.on_begin()
+                view.on_failure(run_budget.KEY_REFUSED)
+                self.assertEqual(run_budget.block_mode(board(), held, view), mode)
+
+    def test_cap_applies(self):
+        # AC-1.5: recommended 6000 against a cap of 5000 keeps the field and
+        # adds the cap note; at or under the cap, no note.
+        above = numbers(recommended="6000", cap="5000")
+        self.assertTrue(run_budget.cap_applies(above))
+        self.assertEqual(
+            run_budget.block_mode(board(), above, loaded_view()), run_budget.FIELD
+        )
+        self.assertFalse(
+            run_budget.cap_applies(numbers(recommended="5000", cap="5000"))
+        )
+        self.assertFalse(run_budget.cap_applies(numbers()))
+
+    def test_too_large(self):
+        # AC-1.6: minimum 5001 against a cap of 5000; a minimum at the cap
+        # still runs.
+        self.assertEqual(
+            run_budget.block_mode(board(), too_large(), loaded_view()),
+            run_budget.TOO_LARGE,
+        )
+        at_cap = numbers(recommended="6000", minimum="5000", cap="5000")
+        self.assertEqual(
+            run_budget.block_mode(board(), at_cap, loaded_view()), run_budget.FIELD
+        )
+
+
+class BudgetViewTest(unittest.TestCase):
+    """One case per mode: the rows the panel shows, and no other."""
+
+    def test_free(self):
+        # AC-1.7: the admin line, no field, no Balance row; Recommended stays.
+        self.assertEqual(
+            run_budget.budget_view(run_budget.FREE, numbers(is_free=True)),
+            layout(recommended=True, admin_line=True),
+        )
+
+    def test_too_large(self):
+        # AC-1.6: the sentence, no field, Upload again.
+        self.assertEqual(
+            run_budget.budget_view(
+                run_budget.TOO_LARGE, too_large(), error=run_budget.OUT_OF_RANGE
+            ),
+            layout(
+                recommended=True, balance=True, too_large_line=True, upload_again=True
+            ),
+        )
+
+    def test_ineligible(self):
+        # AC-1.13: the reason line and Upload again in place of the field and
+        # the Recommended and Balance rows; no estimate failure line either.
+        self.assertEqual(
+            run_budget.budget_view(
+                run_budget.INELIGIBLE,
+                numbers(),
+                run_budget.FAILED,
+                run_budget.NOT_WHOLE,
+            ),
+            layout(reason_line=True, upload_again=True),
+        )
+        self.assertEqual(
+            run_budget.budget_view(run_budget.INELIGIBLE, None),
+            layout(reason_line=True, upload_again=True),
+        )
+
+    def test_field_without_cap_note(self):
+        # AC-1.1, AC-1.3, AC-1.4: Recommended, Balance and the field; the
+        # message only with a validation code.
+        self.assertEqual(
+            run_budget.budget_view(run_budget.FIELD, numbers()),
+            layout(recommended=True, balance=True, field=True),
+        )
+        self.assertEqual(
+            run_budget.budget_view(
+                run_budget.FIELD, numbers(), error=run_budget.NOT_A_NUMBER
+            ),
+            layout(recommended=True, balance=True, field=True, error=True),
+        )
+
+    def test_field_with_cap_note(self):
+        # AC-1.5: recommended above the cap adds the cap note under the field;
+        # a failed re-read adds its line and Retry under it too.
+        above = numbers(recommended="6000", cap="5000")
+        self.assertEqual(
+            run_budget.budget_view(run_budget.FIELD, above),
+            layout(recommended=True, balance=True, field=True, cap_note=True),
+        )
+        self.assertEqual(
+            run_budget.budget_view(run_budget.FIELD, above, run_budget.FAILED),
+            layout(
+                recommended=True,
+                balance=True,
+                field=True,
+                cap_note=True,
+                failure_line=True,
+                retry=True,
+            ),
+        )
+
+    def test_loading(self):
+        # AC-1.8, FR-1: nothing but the block's fixed lines while loading,
+        # a failure from an earlier read included.
+        for failure in (None, run_budget.FAILED):
+            with self.subTest(failure=failure):
+                self.assertEqual(
+                    run_budget.budget_view(run_budget.LOADING, None, failure),
+                    layout(),
+                )
+
+    def test_failed(self):
+        # AC-1.8: with nothing held, only the failure line; Retry for FAILED,
+        # none for a refused key.
+        self.assertEqual(
+            run_budget.budget_view(run_budget.FAILED, None, run_budget.FAILED),
+            layout(failure_line=True, retry=True),
+        )
+        self.assertEqual(
+            run_budget.budget_view(
+                run_budget.KEY_REFUSED, None, run_budget.KEY_REFUSED
+            ),
+            layout(failure_line=True),
         )
 
 
@@ -421,13 +721,17 @@ class CheckBudgetTest(unittest.TestCase):
 
     def test_loading_writes_nothing_and_keeps_start_off(self):
         # FR-1, AC-1.8: no numbers yet, so no default, no message, Start off.
-        check = run_budget.check_budget(None, loaded_view(), self.field, "", False)
+        check = run_budget.check_budget(
+            None, loaded_view(), self.field, "", False, run_budget.LOADING
+        )
         self.assertEqual(check, run_budget.BudgetCheck(None, None, None, False))
 
     def test_default_is_written_and_sent(self):
         # AC-1.2, AC-1.11, FR-2: the first refresh writes the default, and
         # Start sends it as whole credits.
-        check = run_budget.check_budget(numbers(), loaded_view(), self.field, "", False)
+        check = run_budget.check_budget(
+            numbers(), loaded_view(), self.field, "", False, run_budget.FIELD
+        )
         self.assertEqual(check, run_budget.BudgetCheck("45", 45, None, True))
         self.assertIsInstance(check.credits, int)
 
@@ -435,7 +739,7 @@ class CheckBudgetTest(unittest.TestCase):
         # AC-1.4, AC-1.11: the typed text decides, in message order.
         self.field.on_user_text("12.5")
         check = run_budget.check_budget(
-            numbers(), loaded_view(), self.field, "12.5", False
+            numbers(), loaded_view(), self.field, "12.5", False, run_budget.FIELD
         )
         self.assertEqual(
             check, run_budget.BudgetCheck(None, None, run_budget.NOT_WHOLE, False)
@@ -447,7 +751,7 @@ class CheckBudgetTest(unittest.TestCase):
         self.field.on_user_text("abc")
         self.field.set_lowered(40)
         check = run_budget.check_budget(
-            numbers(), loaded_view(), self.field, "abc", False
+            numbers(), loaded_view(), self.field, "abc", False, run_budget.FIELD
         )
         self.assertEqual(check, run_budget.BudgetCheck("40", 40, None, True))
 
@@ -461,6 +765,7 @@ class CheckBudgetTest(unittest.TestCase):
             self.field,
             "abc",
             False,
+            run_budget.FREE,
         )
         self.assertEqual(check, run_budget.BudgetCheck(None, None, None, True))
 
@@ -469,13 +774,30 @@ class CheckBudgetTest(unittest.TestCase):
         # never starts twice.
         view = loaded_view()
         view.on_begin()
-        check = run_budget.check_budget(numbers(), view, self.field, "45", False)
+        check = run_budget.check_budget(
+            numbers(), view, self.field, "45", False, run_budget.FIELD
+        )
         self.assertFalse(check.start)
         self.assertEqual(check.credits, 45)
         check = run_budget.check_budget(
-            numbers(), loaded_view(), self.field, "45", True
+            numbers(), loaded_view(), self.field, "45", True, run_budget.FIELD
         )
         self.assertFalse(check.start)
+
+    def test_blocked_modes_keep_start_off(self):
+        # AC-1.6, AC-1.11, AC-1.13: the mode reaches the Start rule, so a
+        # budget that passes AC-1.4 still sends nothing on a board the server
+        # cannot route, and a board above the cap fails its default.
+        check = run_budget.check_budget(
+            numbers(), loaded_view(), self.field, "45", False, run_budget.INELIGIBLE
+        )
+        self.assertEqual(check, run_budget.BudgetCheck("45", 45, None, False))
+        check = run_budget.check_budget(
+            too_large(), loaded_view(), self.field, "", False, run_budget.TOO_LARGE
+        )
+        self.assertEqual(
+            check, run_budget.BudgetCheck("5000", None, run_budget.OUT_OF_RANGE, False)
+        )
 
 
 if __name__ == "__main__":

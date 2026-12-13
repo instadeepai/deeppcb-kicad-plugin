@@ -65,6 +65,9 @@ KEY_REFUSED_TEXT = "DeepPCB refused the API key. Check it under Settings."
 # AC-1.8: any other estimate failure (with Retry).
 ESTIMATE_FAILED_TEXT = "We couldn't load the run estimate."
 
+# AC-1.7: a free run (an admin run), in place of the field.
+ADMIN_RUN_TEXT = "Admin runs spend no credits."
+
 # AC-1.1, AC-1.3: the budget block's row labels. They end in a colon, as
 # every label/value row in the Status panel does ("Board Status:").
 RECOMMENDED_LABEL = "Recommended for this board:"
@@ -140,6 +143,20 @@ def range_error_text(minimum: Any, cap: Any) -> str:
     return (
         f"Choose between {format_amount(minimum)} and {format_amount(cap)} "
         "credits for this run."
+    )
+
+
+def cap_note_text(cap: Any) -> str:
+    """AC-1.5's note under the field when the recommended credits pass the
+    cap, with the cap per FR-6 ("5,000")."""
+    return f"The {format_amount(cap)}-credit cap applies to this run."
+
+
+def too_large_text(cap: Any) -> str:
+    """AC-1.6's sentence in place of the field when the minimum passes the
+    cap, with the cap per FR-6 ("5,000")."""
+    return (
+        f"This board is too large to run within the {format_amount(cap)}-credit limit."
     )
 
 

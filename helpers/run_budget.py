@@ -13,7 +13,8 @@
 # limitations under the License.
 
 """The budget block's rules: its numbers, the default budget, validation, the
-field across reads, the run estimate reads, and when Start Routing is enabled.
+field across reads, the run estimate reads, the block's mode and the rows it
+shows, and when Start Routing is enabled.
 
 Standard library only, with no wx and no package-relative import, so the
 tests load it by path. It imports neither contracts nor formats: boards and
@@ -34,6 +35,14 @@ OUT_OF_RANGE = "OUT_OF_RANGE"
 KEY_REFUSED = "KEY_REFUSED"
 BOARD_UNREADABLE = "BOARD_UNREADABLE"
 FAILED = "FAILED"
+
+# block_mode results, besides KEY_REFUSED and FAILED above, which name the
+# block with a failed read and nothing held.
+INELIGIBLE = "INELIGIBLE"
+LOADING = "LOADING"
+FREE = "FREE"
+TOO_LARGE = "TOO_LARGE"
+FIELD = "FIELD"
 
 BOARD_NOT_FOUND = "Board.Errors.BoardNotFound"
 PENDING = "Pending"
@@ -284,23 +293,58 @@ class EstimateView:
         self.failure = None
 
 
+def cap_applies(numbers: BudgetNumbers) -> bool:
+    """Whether the recommended credits pass the per-run cap (AC-1.5)."""
+    return numbers.recommended > numbers.cap
+
+
+def block_mode(board: Any, numbers: Optional[BudgetNumbers], view: EstimateView) -> str:
+    """The budget block's mode for the latest board read and run estimate.
+
+    The first that holds wins: INELIGIBLE (the board read says the server
+    cannot route the board, AC-1.13), LOADING, KEY_REFUSED, FAILED, FREE
+    (AC-1.7), TOO_LARGE (the minimum passes the cap, AC-1.6), FIELD.
+
+    LOADING, KEY_REFUSED and FAILED apply only while `view` holds no estimate
+    for the key: a re-read or a failed re-read keeps the held mode, and
+    budget_view adds the failure line under it. LOADING also covers a held
+    estimate on a board read with no numbers yet (FR-1).
+    """
+    if board is not None and not board.routing_eligibility.is_valid:
+        return INELIGIBLE
+    if view.estimate is None:
+        if view.fetching or view.failure is None:
+            return LOADING
+        return view.failure
+    if numbers is None:
+        return LOADING
+    if numbers.is_free:
+        return FREE
+    if numbers.minimum > numbers.cap:
+        return TOO_LARGE
+    return FIELD
+
+
 def start_enabled(
     numbers: Optional[BudgetNumbers],
     view: EstimateView,
     validation_ok: bool,
     start_in_progress: bool,
+    mode: str,
 ) -> bool:
     """Whether Start Routing is enabled (AC-1.11).
 
-    Only while the estimate is loaded: off during each re-read, so Start never
-    acts on numbers older than the latest read, and off after a failed one.
-    Then the run is free, or the budget passes AC-1.4.
+    Only in FREE or FIELD mode, so never for a board the server cannot route
+    or one above the cap. Only while the estimate is loaded: off during each
+    re-read, so Start never acts on numbers older than the latest read, and
+    off after a failed one. Then the run is free, or the budget passes
+    AC-1.4.
     """
-    if start_in_progress or numbers is None:
+    if start_in_progress or numbers is None or mode not in (FREE, FIELD):
         return False
     if view.estimate is None or view.fetching or view.failed:
         return False
-    return numbers.is_free or validation_ok
+    return mode == FREE or validation_ok
 
 
 def shows_retry(failure: Optional[str]) -> bool:
@@ -310,6 +354,67 @@ def shows_retry(failure: Optional[str]) -> bool:
     Settings.
     """
     return failure == FAILED
+
+
+@dataclass(frozen=True)
+class BudgetView:
+    """Which budget block rows show: flags only, no text.
+
+    The panel shows each widget from its flag and from nothing else, so every
+    mode's layout has a test here.
+    """
+
+    # "Recommended for this board" and its value.
+    recommended: bool
+    # "Balance" and its value.
+    balance: bool
+    # The Budget label and field, with the hint under it.
+    field: bool
+    # The AC-1.4 message under the field.
+    error: bool
+    # AC-1.5: "The {cap}-credit cap applies to this run." under the field.
+    cap_note: bool
+    # AC-1.7: "Admin runs spend no credits." in place of the field.
+    admin_line: bool
+    # AC-1.6: "This board is too large to run within the {cap}-credit limit."
+    too_large_line: bool
+    # AC-1.13: the server's routingEligibility.reason in place of the block.
+    reason_line: bool
+    # AC-1.6, AC-1.13: runs the New Job flow.
+    upload_again: bool
+    # AC-1.8: the estimate failure line, and Retry beside it.
+    failure_line: bool
+    retry: bool
+
+
+def budget_view(
+    mode: str,
+    numbers: Optional[BudgetNumbers],
+    failure: Optional[str] = None,
+    error: Optional[str] = None,
+) -> BudgetView:
+    """The rows the block shows in `mode` (block_mode).
+
+    `failure` is the EstimateView's failure: in a held mode a failed re-read
+    adds its line and Retry under the rows. `error` is the check's
+    validate_budget code, shown only under a field.
+    """
+    held = mode in (FREE, TOO_LARGE, FIELD)
+    failure_line = failure is not None and (held or mode in (KEY_REFUSED, FAILED))
+    field = mode == FIELD
+    return BudgetView(
+        recommended=held,
+        balance=mode in (TOO_LARGE, FIELD),
+        field=field,
+        error=field and error is not None,
+        cap_note=field and numbers is not None and cap_applies(numbers),
+        admin_line=mode == FREE,
+        too_large_line=mode == TOO_LARGE,
+        reason_line=mode == INELIGIBLE,
+        upload_again=mode in (INELIGIBLE, TOO_LARGE),
+        failure_line=failure_line,
+        retry=failure_line and shows_retry(failure),
+    )
 
 
 @dataclass(frozen=True)
@@ -333,6 +438,7 @@ def check_budget(
     field: BudgetFieldState,
     shown_text: str,
     start_in_progress: bool,
+    mode: str,
 ) -> BudgetCheck:
     """The block's field, message and Start for the latest numbers (AC-1.4,
     AC-1.10, AC-1.11).
@@ -341,6 +447,7 @@ def check_budget(
     after the write is the one validated, so a kept typed budget is checked
     against the new numbers. The panel enables Start from `start` and its
     click sends `credits`, so the button and the click follow one rule.
+    `mode` is the block_mode the panel shows.
 
     Not a pure check: it takes the field's owed write (`text_for` returns
     it once), so the caller writes `write` into the field every time. The
@@ -358,5 +465,5 @@ def check_budget(
         write=write,
         credits=credits,
         error=error,
-        start=start_enabled(numbers, view, error is None, start_in_progress),
+        start=start_enabled(numbers, view, error is None, start_in_progress, mode),
     )

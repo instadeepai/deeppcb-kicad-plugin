@@ -17,9 +17,11 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
-from module_loader import load
+from module_loader import REPO_ROOT, load
 
 contracts = load("helpers/contracts.py", "contracts")
+
+INELIGIBLE_FIXTURE = REPO_ROOT / "tests" / "fixtures" / "board_pending_ineligible.json"
 
 
 def utc(*args) -> datetime:
@@ -156,6 +158,39 @@ class BoardEstimateTest(unittest.TestCase):
                 board = board_from_text(text)
                 self.assertIsNone(board.estimate)
                 self.assertIsNone(board.cap_credits)
+
+
+class RoutingEligibilityTest(unittest.TestCase):
+    def test_invalid_with_reason(self):
+        # AC-1.13: a Pending board read the server cannot route carries
+        # isValid false and the server's reason, read from the wire as text.
+        text = INELIGIBLE_FIXTURE.read_text(encoding="utf-8")
+        board = board_from_text(text)
+        self.assertEqual(board.board_status, "Pending")
+        self.assertFalse(board.routing_eligibility.is_valid)
+        self.assertEqual(
+            board.routing_eligibility.reason,
+            json.loads(text)["routingEligibility"]["reason"],
+        )
+        self.assertTrue(board.routing_eligibility.reason)
+        # The board check still sends the numbers; the eligibility decides.
+        self.assertEqual(board.estimate.minimum_credits, Decimal("27.0"))
+        self.assertEqual(board.cap_credits, Decimal("5000.0"))
+
+    def test_missing_reads_valid(self):
+        # AC-1.13: a board read without routingEligibility, or with a null
+        # or valid one, reads as valid with no reason.
+        for text in (
+            '{"boardStatus": "Pending"}',
+            '{"boardStatus": "Pending", "routingEligibility": null}',
+            '{"boardStatus": "Pending", "routingEligibility": {}}',
+            '{"boardStatus": "Pending",'
+            ' "routingEligibility": {"isValid": true, "reason": null}}',
+        ):
+            with self.subTest(text=text):
+                eligibility = board_from_text(text).routing_eligibility
+                self.assertTrue(eligibility.is_valid)
+                self.assertIsNone(eligibility.reason)
 
 
 class RunEstimateTest(unittest.TestCase):

@@ -1,0 +1,66 @@
+{
+  "_source": "A Pending board read above the routing limits (10 layers against 8; the 8 layers and 1000 air wires anakin seeds in its board settings). Built from anakin BoardWithRevisionsDto and Errors.AdvancedRoutingRunError, not recorded on eqx (DEV-18); ids, names and the support email scrubbed.",
+  "userId": "scrubbed-user-id",
+  "boardId": "00000000-0000-0000-0000-000000000000",
+  "boardPId": "scrubbed-board-pid",
+  "name": "scrubbed-board-name",
+  "inputType": "Kicad",
+  "type": "Routing",
+  "createdOn": "2026-12-13T09:41:07.1234567+00:00",
+  "layers": 10,
+  "pins": 412,
+  "ratsNest": 183,
+  "totalAirWires": 183,
+  "totalComponents": 96,
+  "isFree": false,
+  "confirmed": false,
+  "boardStatus": "Pending",
+  "requiresCredits": true,
+  "awaitsSystemResumeUntil": null,
+  "routingEligibility": {
+    "isValid": false,
+    "reason": "This version of DeepPCB only supports boards with up to 8 layers and 1000 air wires in total. For bigger boards, please contact us at <scrubbed email>"
+  },
+  "placementEligibility": {
+    "isValid": true,
+    "reason": null
+  },
+  "estimate": {
+    "minimumCredits": 27.0,
+    "recommendedBoardCredits": 45.0
+  },
+  "capCredits": 5000.0,
+  "workflow": {
+    "id": "00000000-0000-0000-0000-000000000000",
+    "jobType": "Routing",
+    "startedOn": null,
+    "endsOn": null,
+    "creditsReserved": 0.0,
+    "creditsSpent": 0.0,
+    "continuesWorkflowId": null,
+    "revisions": [
+      {
+        "revisionNumber": 0,
+        "isConvergenceRevision": false
+      }
+    ]
+  },
+  "workflows": [
+    {
+      "id": "00000000-0000-0000-0000-000000000000",
+      "jobType": "Routing",
+      "startedOn": null,
+      "endsOn": null,
+      "creditsReserved": 0.0,
+      "creditsSpent": 0.0,
+      "continuesWorkflowId": null,
+      "revisions": [
+        {
+          "revisionNumber": 0,
+          "isConvergenceRevision": false
+        }
+      ]
+    }
+  ],
+  "warnings": []
+}

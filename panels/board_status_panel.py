@@ -324,19 +324,42 @@ class BoardStatusPanel(KiCadDockablePanel):
             self.budget_input,
         ):
             # No bottom border: the rows sit 5 px apart. With Advanced
-            # Settings collapsed and no solution offer, every block state
-            # fits a 420 px tall pane, an AC-1.4 message with a failure line
-            # and Retry included (414 px, PR 1 harness). Taller combined
-            # states raise the AUI pane's MinSize to the sizer's (DEV-17).
+            # Settings collapsed and no solution offer, the default Pending
+            # state needs 370 px, and each single block state fits a 420 px
+            # tall pane (the cap note 389 px, story 3 harness). Combined
+            # states (an AC-1.4 message, the cap note and a failure line with
+            # Retry: 433 px) raise the AUI pane's MinSize to the sizer's
+            # (DEV-17).
             grid.Add(
                 window, 0, wx.LEFT | wx.RIGHT | wx.TOP | wx.ALIGN_CENTER_VERTICAL, 5
             )
         setup_sizer.Add(grid, 0, wx.LEFT | wx.RIGHT, 5)
 
+        # In place of the field, in line with the grid's text: a free run's
+        # line (AC-1.7), a board above the cap (AC-1.6) or the server's
+        # reason for a board it cannot route (AC-1.13), with Upload again
+        # under the last two.
+        block_lines = wx.BoxSizer(wx.VERTICAL)
+        self.admin_run_label = wx.StaticText(parent, label=formats.ADMIN_RUN_TEXT)
+        self.too_large_label = wx.StaticText(parent, label="")
+        self.ineligible_label = wx.StaticText(parent, label="")
+        for label in (
+            self.admin_run_label,
+            self.too_large_label,
+            self.ineligible_label,
+        ):
+            block_lines.Add(label, 0, wx.LEFT | wx.RIGHT | wx.TOP, 5)
+        self.upload_again_btn = wx.Button(parent, label="Upload again")
+        self.upload_again_btn.Bind(wx.EVT_BUTTON, self.on_upload_again)
+        block_lines.Add(self.upload_again_btn, 0, wx.LEFT | wx.TOP, 5)
+        setup_sizer.Add(block_lines, 0, wx.LEFT | wx.RIGHT, 5)
+
         # Under the field, in line with the grid's text.
         field_notes = wx.BoxSizer(wx.VERTICAL)
         self.budget_error_label = wx.StaticText(parent, label="")
         field_notes.Add(self.budget_error_label, 0, wx.LEFT | wx.RIGHT | wx.TOP, 5)
+        self.cap_note_label = self._secondary_text(parent, "")
+        field_notes.Add(self.cap_note_label, 0, wx.LEFT | wx.RIGHT | wx.TOP, 5)
         self.budget_hint_label = self._secondary_text(parent, formats.BUDGET_HINT_TEXT)
         field_notes.Add(self.budget_hint_label, 0, wx.LEFT | wx.RIGHT | wx.TOP, 5)
         setup_sizer.Add(field_notes, 0, wx.LEFT | wx.RIGHT, 5)
@@ -389,7 +412,12 @@ class BoardStatusPanel(KiCadDockablePanel):
             self.balance_value,
             self.budget_label,
             self.budget_input,
+            self.admin_run_label,
+            self.too_large_label,
+            self.ineligible_label,
+            self.upload_again_btn,
             self.budget_error_label,
+            self.cap_note_label,
             self.budget_hint_label,
             self.estimate_failure_label,
             self.retry_estimate_btn,
@@ -725,6 +753,9 @@ class BoardStatusPanel(KiCadDockablePanel):
             tuple(window.IsShown() for window in self._budget_widgets()),
             self.budget_error_label.GetLabel(),
             self.estimate_failure_label.GetLabel(),
+            self.too_large_label.GetLabel(),
+            self.ineligible_label.GetLabel(),
+            self.cap_note_label.GetLabel(),
         )
         if layout_key != self._last_layout_key:
             self._last_layout_key = layout_key
@@ -762,11 +793,20 @@ class BoardStatusPanel(KiCadDockablePanel):
                 )
 
         elif board_status in TERMINAL_STATES:
-            if not self._on_new_board_requested:
-                return
-            # Deferred: this flow replaces the status panel, and destroying the
-            # panel that owns this button from inside its own event handler
-            # returns wx into a deleted object.
+            self._request_new_board()
+
+    def on_upload_again(self, event):
+        """Upload the open KiCad board as a new board (AC-1.6, AC-1.13)."""
+        self._request_new_board()
+
+    def _request_new_board(self) -> None:
+        """Run the New Job flow: upload the open KiCad board as a new board.
+
+        Deferred: this flow replaces the status panel, and destroying the
+        panel that owns the clicked button from inside its own event handler
+        returns wx into a deleted object.
+        """
+        if self._on_new_board_requested:
             wx.CallAfter(self._on_new_board_requested)
 
     def on_solution_selected(self, event):
@@ -876,24 +916,30 @@ class BoardStatusPanel(KiCadDockablePanel):
 
         Runs after every read, estimate result and edit, and before a Start
         click sends anything. Start Routing follows the returned check
-        (run_budget.check_budget, AC-1.11); nothing else turns it on.
+        (run_budget.check_budget, AC-1.11); nothing else turns it on. Which
+        rows show comes from run_budget.budget_view and nothing else.
         """
         view = self._estimate_view
-        numbers = run_budget.budget_numbers(self.deeppcb_board, view.estimate)
+        board = self.deeppcb_board
+        numbers = run_budget.budget_numbers(board, view.estimate)
+        mode = run_budget.block_mode(board, numbers, view)
         check = run_budget.check_budget(
-            numbers, view, self._budget_field, self.budget_input.GetValue(), False
+            numbers,
+            view,
+            self._budget_field,
+            self.budget_input.GetValue(),
+            False,
+            mode,
         )
         if check.write is not None and check.write != self.budget_input.GetValue():
             # Never SetValue: it fires EVT_TEXT, and this text would count
             # as typed.
             self.budget_input.ChangeValue(check.write)
-        held = numbers is not None
-        error_text = ""
-        if check.error is not None:
-            error_text = formats.budget_error_text(
-                check.error, numbers.minimum, numbers.cap
-            )
-        if held:
+        shown = run_budget.budget_view(mode, numbers, view.failure, check.error)
+
+        # Texts first, for every row that has data; the flags decide which
+        # rows show.
+        if numbers is not None:
             self._set_text(
                 self.recommended_value, formats.format_credits(numbers.recommended)
             )
@@ -901,25 +947,44 @@ class BoardStatusPanel(KiCadDockablePanel):
                 self._set_text(
                     self.balance_value, formats.format_balance(numbers.balance)
                 )
-
-        for window in (
-            self.recommended_label,
-            self.recommended_value,
-            self.budget_label,
-            self.budget_input,
-            self.budget_hint_label,
-        ):
-            window.Show(held)
-        has_balance = held and numbers.balance is not None
-        self.balance_label.Show(has_balance)
-        self.balance_value.Show(has_balance)
+            self._set_text(
+                self.cap_note_label, formats.cap_note_text(numbers.cap), wrap=True
+            )
+            self._set_text(
+                self.too_large_label, formats.too_large_text(numbers.cap), wrap=True
+            )
+        error_text = ""
+        if check.error is not None:
+            error_text = formats.budget_error_text(
+                check.error, numbers.minimum, numbers.cap
+            )
         self._set_text(self.budget_error_label, error_text, wrap=True)
-        self.budget_error_label.Show(bool(error_text))
+        reason = board.routing_eligibility.reason if board is not None else None
+        self._set_text(self.ineligible_label, reason or "", wrap=True)
+        self._set_text(
+            self.estimate_failure_label,
+            formats.estimate_failure_text(view.failure),
+            wrap=True,
+        )
 
-        failure_text = formats.estimate_failure_text(view.failure)
-        self._set_text(self.estimate_failure_label, failure_text, wrap=True)
-        self.estimate_failure_label.Show(bool(failure_text))
-        self.retry_estimate_btn.Show(run_budget.shows_retry(view.failure))
+        for windows, visible in (
+            ((self.recommended_label, self.recommended_value), shown.recommended),
+            ((self.balance_label, self.balance_value), shown.balance),
+            (
+                (self.budget_label, self.budget_input, self.budget_hint_label),
+                shown.field,
+            ),
+            ((self.budget_error_label,), shown.error),
+            ((self.cap_note_label,), shown.cap_note),
+            ((self.admin_run_label,), shown.admin_line),
+            ((self.too_large_label,), shown.too_large_line),
+            ((self.ineligible_label,), shown.reason_line),
+            ((self.upload_again_btn,), shown.upload_again),
+            ((self.estimate_failure_label,), shown.failure_line),
+            ((self.retry_estimate_btn,), shown.retry),
+        ):
+            for window in windows:
+                window.Show(visible)
         self.retry_estimate_btn.Enable(not view.fetching)
 
         self.start_routing_btn.Enable(check.start)

@@ -170,6 +170,26 @@ class BoardEstimate:
 
 
 @dataclass
+class RoutingEligibility:
+    """Whether DeepPCB can route the board, and its reason when it cannot (AC-1.13)."""
+
+    is_valid: bool = True
+    # The server's refusal sentence; None while the board can route.
+    reason: Optional[str] = None
+
+    @staticmethod
+    def from_dict(data: Any) -> "RoutingEligibility":
+        """Only `isValid: false` reads invalid; a missing object reads valid,
+        as a board read from before the server sent one."""
+        if not isinstance(data, dict) or data.get("isValid") is not False:
+            return RoutingEligibility()
+        reason = data.get("reason")
+        return RoutingEligibility(
+            is_valid=False, reason=reason if isinstance(reason, str) else None
+        )
+
+
+@dataclass
 class DeepPCBBoard:
     board_status: str
     board_pid: str
@@ -180,6 +200,7 @@ class DeepPCBBoard:
     workflow: Optional[Workflow]
     workflows: List[Workflow]
     raw: dict
+    routing_eligibility: RoutingEligibility = field(default_factory=RoutingEligibility)
 
     @staticmethod
     def from_dict(data: dict) -> "DeepPCBBoard":
@@ -193,6 +214,9 @@ class DeepPCBBoard:
             workflow=Workflow.from_dict(workflow_data) if workflow_data else None,
             workflows=[Workflow.from_dict(w) for w in data.get("workflows", [])],
             raw=data,
+            routing_eligibility=RoutingEligibility.from_dict(
+                data.get("routingEligibility")
+            ),
         )
 
     def get_latest_revision(self) -> Optional[Revision]:

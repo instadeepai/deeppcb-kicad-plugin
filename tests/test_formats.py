@@ -107,6 +107,27 @@ class RangeErrorTextTest(unittest.TestCase):
         )
 
 
+class CapTextTest(unittest.TestCase):
+    def test_cap_note(self):
+        # AC-1.5, FR-6: the cap prints grouped with no decimals, from the
+        # wire's Decimal or a plain int.
+        for cap in (Decimal("5000.0"), 5000):
+            with self.subTest(cap=cap):
+                self.assertEqual(
+                    formats.cap_note_text(cap),
+                    "The 5,000-credit cap applies to this run.",
+                )
+
+    def test_too_large(self):
+        # AC-1.6, FR-6: the same cap format inside the too-large sentence.
+        for cap in (Decimal("5000.0"), 5000):
+            with self.subTest(cap=cap):
+                self.assertEqual(
+                    formats.too_large_text(cap),
+                    "This board is too large to run within the 5,000-credit limit.",
+                )
+
+
 class BudgetErrorTextTest(unittest.TestCase):
     def test_spec_copy(self):
         # AC-1.4: the 3 messages, word for word, in validation order.
@@ -163,6 +184,10 @@ class FixedCopyTest(unittest.TestCase):
         self.assertEqual(formats.RECOMMENDED_LABEL, "Recommended for this board:")
         self.assertEqual(formats.BALANCE_LABEL, "Balance:")
         self.assertEqual(formats.BUDGET_LABEL, "Budget (credits):")
+
+    def test_admin_run_line(self):
+        # AC-1.7: a free run's line, word for word; a sentence, so no colon.
+        self.assertEqual(formats.ADMIN_RUN_TEXT, "Admin runs spend no credits.")
 
     def test_every_estimate_failure_has_its_line(self):
         # AC-1.8: each failure kind an EstimateView holds maps to its line;
