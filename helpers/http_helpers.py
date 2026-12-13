@@ -166,7 +166,8 @@ def get_no_retry_session() -> requests.Session:
 
     An agent run that 502s at the gateway may already have executed
     server-side tools, so a retry duplicates their effects. A run confirm
-    (submit_board) reserves credits the same way: it goes out once (F-6).
+    (submit_board) reserves credits the same way, and a Stop (stop_board)
+    gives them back: each goes out once (F-6).
     """
     global _no_retry_session
     if _no_retry_session is None:
@@ -447,12 +448,20 @@ def create_board(
 
 
 def stop_board(board_id: str, swagger_url: str, api_key: str) -> Dict[str, Any]:
+    """Stop the board's run, sent once (F-6).
+
+    The shared session replays PATCH on 500/502/503/504, and a replayed Stop
+    whose first answer got lost meets the StopRequested board and answers 409
+    BoardWorkflowMustBeRunning. A lost answer leads to one board read instead
+    (routing_jobs.stop_run).
+    """
     url = f"{swagger_url}/boards/{board_id}/stop"
 
     return make_request(
         method="PATCH",
         url=url,
         headers=build_headers(api_key, "application/json-patch+json"),
+        session=get_no_retry_session(),
     )
 
 

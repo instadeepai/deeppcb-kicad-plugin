@@ -225,6 +225,39 @@ class SubmitBoardTest(unittest.TestCase):
         self.assertIsInstance(body["credits"], int)
 
 
+class StopBoardTest(unittest.TestCase):
+    def test_uses_no_retry_session(self):
+        # F-6, R-3, AC-3.13: Stop goes out once, on the session that never
+        # replays, with no body; the client parses the answer through
+        # BoardStopResponse.from_result.
+        no_retry = FakeSession(202, "")
+        shared = FakeSession(202, "")
+        client = client_module.DeepPCBClient(URL, "key")
+        with mock.patch.object(
+            http, "get_no_retry_session", return_value=no_retry
+        ), mock.patch.object(http, "get_session", return_value=shared):
+            response = client.stop_board("b1")
+        self.assertTrue(response.success)
+        self.assertEqual(shared.calls, [])
+        self.assertEqual(len(no_retry.calls), 1)
+        call = no_retry.calls[0]
+        self.assertEqual(call["method"], "PATCH")
+        self.assertEqual(call["url"], f"{URL}/boards/b1/stop")
+        self.assertIsNone(call["json"])
+
+        body = (
+            '{"errorCode": "Board.Errors.BoardWorkflowMustBeRunning",'
+            ' "errorMessage": "Board workflow must be running"}'
+        )
+        with mock.patch.object(
+            http, "get_no_retry_session", return_value=FakeSession(409, body)
+        ):
+            refused = client.stop_board("b1")
+        self.assertFalse(refused.success)
+        self.assertEqual(refused.error_code, "Board.Errors.BoardWorkflowMustBeRunning")
+        self.assertEqual(refused.message, "Board workflow must be running")
+
+
 class GetRunEstimateTest(unittest.TestCase):
     def test_reads_routing_estimate_on_shared_session(self):
         # FR-1: a GET for the Routing job, which the shared session may replay.

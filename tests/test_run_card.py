@@ -232,12 +232,13 @@ class CardStateTest(unittest.TestCase):
 
     def test_budget_note_only_with_budget(self):
         # AC-3.7: the do-not-edit note adds the credits sentence only while a
-        # run that took a budget goes.
+        # run that took a budget goes; AC-3.8: not while it starts, since
+        # Stop is off until then (story 5 review S-3).
         cases = {
             "running, paid": (board("Running", entry(reserved=20.0)), True),
             "starting, paid": (
                 board("Starting", entry(reserved=20.0, started=False)),
-                True,
+                False,
             ),
             "continued, head paid": (
                 fixture("board_continued.json"),
@@ -268,7 +269,9 @@ class CardStateTest(unittest.TestCase):
             "StopFailed": (run_card.NEW_JOB, True),
             "Failed": (run_card.NEW_JOB, True),
             "Pending": (run_card.NONE, False),
+            "Starting": (run_card.STOP, False),
             "StopRequested": (run_card.STOP, False),
+            "SomethingNew": (run_card.STOP, False),
         }
         for status, (action, enabled) in cases.items():
             with self.subTest(status=status):
@@ -321,6 +324,123 @@ class CardStateTest(unittest.TestCase):
         card = run_card.card_state(board("Running", entry(started=False)), at(10))
         self.assertIsNone(card.line)
         self.assertEqual(card.button_action, run_card.STOP)
+
+        # Story AC: the Stop outcome line beats the run line, and the Paused
+        # line beats the Stop outcome line.
+        stop = run_card.LastStop("STOP_STILL_RUNNING", "", "Running")
+        card = run_card.card_state(running, at(695), last_stop=stop)
+        self.assertEqual(
+            card.line, run_card.CardLine(run_card.STOP_LINE, ("STOP_STILL_RUNNING", ""))
+        )
+        card = run_card.card_state(both, at(695), last_stop=stop)
+        self.assertEqual(card.line, run_card.CardLine(run_card.PAUSED_LINE, until))
+
+    def test_starting_disables_stop_with_tooltip(self):
+        # AC-3.8: while the board is Starting, Stop is disabled with the
+        # tooltip; R-18: Windows shows no tooltip on a disabled button, so the
+        # card's line says the same sentence.
+        sentence = (
+            "You can stop the run once it starts. A run that never starts returns "
+            "its whole budget."
+        )
+        self.assertEqual(run_card.STARTING_STOP_TEXT, sentence)
+        starting = board("Starting", entry(reserved=20.0, started=False))
+        for in_flight in (False, True):
+            with self.subTest(stop_in_flight=in_flight):
+                card = run_card.card_state(starting, at(10), stop_in_flight=in_flight)
+                self.assertEqual(card.status_word, "Starting")
+                self.assertEqual(card.button_action, run_card.STOP)
+                self.assertFalse(card.button_enabled)
+                self.assertEqual(card.tooltip, sentence)
+                self.assertEqual(
+                    card.line, run_card.CardLine(run_card.STARTING_LINE, sentence)
+                )
+                self.assertFalse(card.budget_note)
+        # Every other card clears the tooltip.
+        for status in ("Running", "StopRequested", "Done", "Pending"):
+            with self.subTest(status=status):
+                card = run_card.card_state(board(status, entry()), at(10))
+                self.assertIsNone(card.tooltip)
+
+    def test_stop_requested_reads_stopping(self):
+        # AC-3.9: StopRequested reads "Stopping…" with no time or credits
+        # line, Stop disabled, no credits clause; no Stop outcome line either.
+        stopping = board("StopRequested", entry(reserved=20.0))
+        for last_stop in (
+            None,
+            run_card.LastStop("STOP_STILL_RUNNING", "", "StopRequested"),
+        ):
+            with self.subTest(last_stop=last_stop):
+                card = run_card.card_state(stopping, at(695), last_stop=last_stop)
+                self.assertEqual(card.status_word, "Stopping…")
+                self.assertEqual(card.status_word, run_card.STOPPING_STATUS_WORD)
+                self.assertEqual(card.button_action, run_card.STOP)
+                self.assertFalse(card.button_enabled)
+                self.assertIsNone(card.line)
+                self.assertFalse(card.budget_note)
+                self.assertIsNone(card.tooltip)
+
+    def test_stop_in_flight_disables_stop(self):
+        # AC-3.13: Stop is disabled from the click until its answer; the run
+        # line and the credits clause stay; New Job is not affected.
+        for status in ("Running", "ReceivingRevisions"):
+            with self.subTest(status=status):
+                running = board(status, entry(reserved=20.0))
+                card = run_card.card_state(running, at(695), stop_in_flight=True)
+                self.assertEqual(card.button_action, run_card.STOP)
+                self.assertFalse(card.button_enabled)
+                self.assertEqual(card.line.kind, run_card.RUN_LINE)
+                self.assertTrue(card.budget_note)
+                self.assertTrue(run_card.card_state(running, at(695)).button_enabled)
+        done = run_card.card_state(board("Done", entry()), at(10), stop_in_flight=True)
+        self.assertEqual(
+            (done.button_action, done.button_enabled), (run_card.NEW_JOB, True)
+        )
+
+    def test_stop_line_only_while_status_unchanged(self):
+        # Story AC, AC-3.8, AC-3.13: the outcome line shows only while the
+        # board reads the status it had at the answer, so "The run is about
+        # to end." shows on Running and is gone on Done.
+        about_to_end = run_card.LastStop("STOP_ABOUT_TO_END", "", "Running")
+        running = board("Running", entry())
+        card = run_card.card_state(running, at(695), last_stop=about_to_end)
+        self.assertEqual(
+            card.line, run_card.CardLine(run_card.STOP_LINE, ("STOP_ABOUT_TO_END", ""))
+        )
+        self.assertTrue(card.button_enabled)
+        for status in ("Done", "Stopped", "ReceivingRevisions"):
+            with self.subTest(status=status):
+                card = run_card.card_state(
+                    board(status, entry()), at(695), last_stop=about_to_end
+                )
+                self.assertNotEqual(
+                    getattr(card.line, "kind", None), run_card.STOP_LINE
+                )
+        # The refusal keeps the server's message for formats to show.
+        refused = run_card.LastStop("STOP_REFUSED", "Not allowed.", "Running")
+        card = run_card.card_state(running, at(695), last_stop=refused)
+        self.assertEqual(card.line.value, ("STOP_REFUSED", "Not allowed."))
+        # An outcome with no sentence shows no line, so a newer answer clears
+        # an earlier warning and the run line comes back.
+        for outcome in ("STOP_ACCEPTED", "STOP_ALREADY_ENDED", "STOP_RELOAD"):
+            with self.subTest(outcome=outcome):
+                card = run_card.card_state(
+                    running,
+                    at(695),
+                    last_stop=run_card.LastStop(outcome, "", "Running"),
+                )
+                self.assertEqual(card.line.kind, run_card.RUN_LINE)
+
+    def test_stop_line_gone_for_the_next_run(self):
+        # Story AC: the panel drops the last Stop once the status moves, so
+        # the line never comes back on the next run of the same board.
+        about_to_end = run_card.LastStop("STOP_ABOUT_TO_END", "", "Running")
+        kept = run_card.keep_last_stop(about_to_end, board("Running", entry()))
+        self.assertIs(kept, about_to_end)
+        self.assertIsNone(run_card.keep_last_stop(kept, board("Done", entry())))
+        self.assertIsNone(run_card.keep_last_stop(None, board("Running", entry())))
+        # No board read: nothing to compare, the answer stays.
+        self.assertIs(run_card.keep_last_stop(about_to_end, None), about_to_end)
 
 
 class RatingGateTest(unittest.TestCase):

@@ -113,6 +113,12 @@ class BoardStatusPanel(KiCadDockablePanel):
         self._is_closing = False
         # When the rating prompt opens on its own (AC-3.10, AC-3.11).
         self._rating = run_card.RatingGate()
+        # Set from the Stop click until _on_stop_done: Stop stays disabled,
+        # and a second click sends nothing (AC-3.13, challenge I-6).
+        self._stop_in_flight = False
+        # The last Stop's answer, kept while the board reads the status it had
+        # then (run_card.keep_last_stop); the card shows its outcome line.
+        self._last_stop: Optional[run_card.LastStop] = None
         # The card update_stop_resume_button last painted; the button's click
         # dispatches on it, so the click follows the label on screen even
         # when a read failed before the repaint (review C-4).
@@ -664,6 +670,10 @@ class BoardStatusPanel(KiCadDockablePanel):
         try:
             if response.success and response.board:
                 self.deeppcb_board = response.board
+                # Once the status moved, the last Stop's line is gone for good.
+                self._last_stop = run_card.keep_last_stop(
+                    self._last_stop, self.deeppcb_board
+                )
 
                 revisions_numbers_list = [
                     str(r) for r in self.deeppcb_board.get_all_revision_numbers()
@@ -737,7 +747,10 @@ class BoardStatusPanel(KiCadDockablePanel):
             self._update_caption(f"DeepPCB - {job_type} ({card.status_word})")
 
         line = formats.card_line_text(card.line)
-        self._set_text(self.card_line_label, line, wrap=True, width=CARD_TEXT_WRAP)
+        # Literal: a refused Stop shows the server's message (AC-3.13).
+        self._set_text(
+            self.card_line_label, line, wrap=True, literal=True, width=CARD_TEXT_WRAP
+        )
         self.card_line_label.Show(bool(line))
 
         if card.button_action == run_card.NONE:
@@ -777,12 +790,18 @@ class BoardStatusPanel(KiCadDockablePanel):
         self._update_layout()
 
     def _card_state(self) -> run_card.CardState:
-        """The card for the last applied board read.
+        """The card for the last applied board read, the panel's one
+        card_state call: a read during a Stop keeps Stop disabled.
 
         `now` is aware: the server's times are, and a naive datetime raises
         TypeError against them on every Running read.
         """
-        return run_card.card_state(self.deeppcb_board, datetime.now(timezone.utc))
+        return run_card.card_state(
+            self.deeppcb_board,
+            datetime.now(timezone.utc),
+            stop_in_flight=self._stop_in_flight,
+            last_stop=self._last_stop,
+        )
 
     def _update_layout(self) -> None:
         """Resize the AUI pane when rows appear or go, or a wrapped line changes.
@@ -822,27 +841,60 @@ class BoardStatusPanel(KiCadDockablePanel):
 
         Dispatches on the card that labels the button (the last one
         update_stop_resume_button painted), so the label and the click
-        cannot disagree (challenge I-5, review C-4).
+        cannot disagree (challenge I-5, review C-4). Makes no HTTP call: the
+        Stop runs on a worker.
         """
         action = self._painted_card.button_action
         if action == run_card.STOP:
-            try:
-                response = self.client.stop_board(self.board_id)
-                if response.success:
-                    self._request_board_read()
-                else:
-                    wx.MessageBox(
-                        f"Failed to stop board: {response.error}",
-                        "Stop Error",
-                        wx.OK | wx.ICON_ERROR,
-                    )
-            except Exception as e:
-                wx.MessageBox(
-                    f"Error stopping board: {str(e)}", "Error", wx.OK | wx.ICON_ERROR
-                )
-
+            self._send_stop(auto_revision=None)
         elif action == run_card.NEW_JOB:
             self._request_new_board()
+
+    def _send_stop(self, auto_revision: Optional[int]) -> None:
+        """Send one Stop on a worker (F-6, R-3).
+
+        Returns at once while a Stop is in flight. Stop stays disabled from
+        here until _on_stop_done, which the worker posts from its finally, so
+        the flag clears after a crash too (challenge I-6). `auto_revision` is
+        story 7's convergence revision; None for a click.
+        """
+        if self._stop_in_flight:
+            return
+        self._stop_in_flight = True
+        self.update_stop_resume_button()
+        client = self.client
+        board_id = self.board_id
+        self._run_on_worker(
+            "stop",
+            lambda: routing_jobs.stop_run(client, board_id),
+            # A crash leaves the Stop unknown: say the run may still go, with
+            # Stop enabled (AC-3.13).
+            lambda error: routing_jobs.StopResult(routing_jobs.STOP_STILL_RUNNING),
+            self._on_stop_done,
+            auto_revision,
+        )
+
+    def _on_stop_done(self, auto_revision: Optional[int], result) -> None:
+        """The Stop's answer, posted from the worker's finally.
+
+        No modal and no error icon: the outcome shows as the card's line,
+        while the board reads the status the panel knew at the answer
+        (AC-3.8, AC-3.13). An accepted Stop, a run that already ended and a
+        read-back that needs a reload read the board; a Stop still running
+        leaves Stop enabled.
+        """
+        if self._is_gone():
+            return
+        self._stop_in_flight = False
+        board = self.deeppcb_board
+        self._last_stop = run_card.LastStop(
+            result.outcome,
+            result.message,
+            board.board_status if board is not None else None,
+        )
+        self.update_stop_resume_button()
+        if result.reloads:
+            self._request_board_read()
 
     def on_upload_again(self, event):
         """Upload the open KiCad board as a new board (AC-1.6, AC-1.13)."""

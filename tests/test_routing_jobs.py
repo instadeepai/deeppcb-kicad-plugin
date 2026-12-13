@@ -125,17 +125,23 @@ class FakeClient:
     """Scripted answers and call counters. The last board answer repeats once
     the script runs out; each read moves the clock by `read_seconds`."""
 
-    def __init__(self, confirm, reads=(), clock=None, read_seconds=0):
+    def __init__(self, confirm, reads=(), clock=None, read_seconds=0, stop=None):
         self.confirm = confirm
         self.reads = list(reads)
         self.clock = clock
         self.read_seconds = read_seconds
+        self.stop = stop
         self.submits = []
+        self.stops = []
         self.read_calls = []
 
     def submit_board(self, board_id, credits, job_type):
         self.submits.append((board_id, credits, job_type))
         return self.confirm
+
+    def stop_board(self, board_id):
+        self.stops.append(board_id)
+        return self.stop
 
     def check_board_status(self, board_id, **kwargs):
         self.read_calls.append(kwargs)
@@ -554,6 +560,171 @@ class StartOutcomeTest(unittest.TestCase):
         self.assertEqual(
             routing_jobs.start_outcome(self.board("Resuming")), routing_jobs.ENDED
         )
+
+
+def stop_answer(status: int, body: str = ""):
+    """A Stop answer, shaped as http_helpers.make_request shapes it."""
+    try:
+        error_body = contracts.parse_json(body) if body else None
+    except ValueError:
+        error_body = None
+    if not isinstance(error_body, dict):
+        error_body = None
+    result = {"status": status, "success": 200 <= status < 300, "response": body}
+    if not result["success"]:
+        result["error_code"] = error_body.get("errorCode") if error_body else None
+        result["error_message"] = error_body.get("errorMessage") if error_body else None
+        result["error_body"] = error_body
+    return contracts.BoardStopResponse.from_result(result)
+
+
+def stop_conflict(code: str, message: str = "Refused."):
+    return stop_answer(409, json.dumps({"errorCode": code, "errorMessage": message}))
+
+
+def synthetic_stop(status: int, text: str):
+    """A timeout or network failure: make_request's answer has no error fields."""
+    return contracts.BoardStopResponse.from_result(
+        {"status": status, "success": False, "response": text}
+    )
+
+
+# A lost Stop answer: a gateway 5xx, a timeout, a TLS or network failure.
+LOST_STOP_ANSWERS = (
+    stop_answer(504, ""),
+    stop_answer(500, "<html>Internal Server Error</html>"),
+    synthetic_stop(408, "Request timed out."),
+    synthetic_stop(495, "Could not verify the TLS certificate."),
+    synthetic_stop(503, "Connection failed: refused"),
+)
+
+
+class StopRunTest(unittest.TestCase):
+    def stop(self, answer, reads=()):
+        """Run one Stop; F-6: every case sends exactly 1 Stop."""
+        client = FakeClient(None, reads or [failed_read()], stop=answer)
+        result = routing_jobs.stop_run(client, "b1")
+        self.assertEqual(client.stops, ["b1"])
+        self.assertEqual(client.submits, [])
+        return result, client
+
+    def test_codes(self):
+        # AC-3.8, AC-3.13: a 2xx and the 3 409 codes map to their outcomes
+        # and read no board; no outcome carries a code or a status.
+        cases = (
+            (stop_answer(202), routing_jobs.STOP_ACCEPTED),
+            (stop_answer(200, "{}"), routing_jobs.STOP_ACCEPTED),
+            (
+                stop_conflict("Board.Errors.BoardRunHasNotStarted"),
+                routing_jobs.STOP_NOT_STARTED_YET,
+            ),
+            (
+                stop_conflict("Board.Errors.BoardIsAboutToFinishProcessing"),
+                routing_jobs.STOP_ABOUT_TO_END,
+            ),
+            (
+                stop_conflict("Board.Errors.BoardWorkflowMustBeRunning"),
+                routing_jobs.STOP_ALREADY_ENDED,
+            ),
+        )
+        for answer, outcome in cases:
+            with self.subTest(outcome=outcome, status=answer.status):
+                result, client = self.stop(answer, [board_read("Running")])
+                self.assertEqual(result, routing_jobs.StopResult(outcome))
+                self.assertEqual(client.read_calls, [])
+
+    def test_refusals_keep_the_server_message(self):
+        # AC-3.13, eqx X-4: any other answer is STOP_REFUSED with the
+        # server's errorMessage only, "" when the body has none; a board the
+        # key cannot see answers Common.Errors.NotAuthorized.
+        cases = (
+            (
+                stop_answer(
+                    403,
+                    '{"errorCode": "Common.Errors.NotAuthorized",'
+                    ' "errorMessage": "User is not allowed to perform this action"}',
+                ),
+                "User is not allowed to perform this action",
+            ),
+            (stop_conflict("Board.Errors.SomethingNew", "Not now."), "Not now."),
+            (
+                stop_answer(
+                    400,
+                    '{"errorCode": "Board.Errors.BadInput", "errorMessage": "Bad."}',
+                ),
+                "Bad.",
+            ),
+            (stop_answer(401, ""), ""),
+            (stop_answer(404, "<html><body>Not Found</body></html>"), ""),
+            (
+                stop_answer(409, '{"errorCode": "Board.Errors.BoardRunHasNotStarted"}'),
+                "",
+            ),
+        )
+        for answer, message in cases[:-1]:
+            with self.subTest(status=answer.status, code=answer.error_code):
+                result, client = self.stop(answer, [board_read("Running")])
+                self.assertEqual(result.outcome, routing_jobs.STOP_REFUSED)
+                self.assertEqual(result.message, message)
+                self.assertNotIn("Errors.", result.message)
+                self.assertEqual(client.read_calls, [])
+        # A known code with no message still maps by its code.
+        result, _ = self.stop(cases[-1][0], [board_read("Running")])
+        self.assertEqual(
+            result, routing_jobs.StopResult(routing_jobs.STOP_NOT_STARTED_YET)
+        )
+
+    def test_uncertain_reads_board_once(self):
+        # AC-3.13, R-3: a lost answer reads the board once, on the 10 s
+        # no-retry read. StopRequested, a finished status or Pending (the run
+        # is over) count as stopped; Running, ReceivingRevisions or a failed
+        # read leave it running; Starting or an unknown status reload.
+        expected = {
+            "StopRequested": routing_jobs.STOP_ACCEPTED,
+            "Done": routing_jobs.STOP_ACCEPTED,
+            "Stopped": routing_jobs.STOP_ACCEPTED,
+            "StopFailed": routing_jobs.STOP_ACCEPTED,
+            "Failed": routing_jobs.STOP_ACCEPTED,
+            "Pending": routing_jobs.STOP_ACCEPTED,
+            "Running": routing_jobs.STOP_STILL_RUNNING,
+            "ReceivingRevisions": routing_jobs.STOP_STILL_RUNNING,
+            "Starting": routing_jobs.STOP_RELOAD,
+            "SomethingNew": routing_jobs.STOP_RELOAD,
+        }
+        for answer in LOST_STOP_ANSWERS:
+            for status, outcome in expected.items():
+                with self.subTest(answer=answer.status, board=status):
+                    result, client = self.stop(answer, [board_read(status)])
+                    self.assertEqual(result, routing_jobs.StopResult(outcome))
+                    self.assertEqual(
+                        client.read_calls, [{"timeout": 10, "retry": False}]
+                    )
+            with self.subTest(answer=answer.status, board="failed read"):
+                result, client = self.stop(answer, [failed_read()])
+                self.assertEqual(
+                    result, routing_jobs.StopResult(routing_jobs.STOP_STILL_RUNNING)
+                )
+                self.assertEqual(len(client.read_calls), 1)
+
+    def test_stop_sent_once(self):
+        # F-6, R-3: exactly one stop_board call per stop_run, read-back cases
+        # included; a lost answer never sends a second Stop.
+        answers = LOST_STOP_ANSWERS + (
+            stop_answer(202),
+            stop_conflict("Board.Errors.BoardWorkflowMustBeRunning"),
+            stop_answer(401, ""),
+        )
+        for answer in answers:
+            for reads in (
+                [board_read("Running")],
+                [board_read("StopRequested")],
+                [board_read("Starting")],
+                [failed_read()],
+            ):
+                with self.subTest(answer=answer.status, read=reads[0].success):
+                    _, client = self.stop(answer, reads)
+                    self.assertEqual(len(client.stops), 1)
+                    self.assertLessEqual(len(client.read_calls), 1)
 
 
 class IsUncertainTest(unittest.TestCase):

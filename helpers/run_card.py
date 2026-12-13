@@ -24,7 +24,7 @@ panel turns a CardLine into its sentence through helpers/formats.py.
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
-from typing import Any, Optional
+from typing import Any, NamedTuple, Optional
 
 # The shared button's action. The panel labels the button from it and
 # dispatches the click on it, so the label and the click cannot disagree
@@ -36,12 +36,37 @@ NONE = "NONE"
 # AC-3.11: the status word while a deployment pauses the run.
 PAUSED_STATUS_WORD = "Paused"
 
-# CardLine kinds; helpers/formats.py card_line_text holds a sentence for each.
-# Later stories add the EC-3 line on top, then the Stop outcome, the
-# convergence line and the Starting sentence between these two.
+# AC-3.9: the status word while the board is StopRequested.
+STOPPING_STATUS_WORD = "Stopping…"
+
+# AC-3.8: why Stop is off while the run starts. The disabled Stop's tooltip,
+# and the card's line too: Windows shows no tooltip on a disabled button
+# (R-18, checked with KiCad 9 and 10 on Windows 11).
+STARTING_STOP_TEXT = (
+    "You can stop the run once it starts. A run that never starts returns its "
+    "whole budget."
+)
+
+# CardLine kinds, highest precedence first; helpers/formats.py card_line_text
+# holds a sentence for each. Story 8 adds the EC-3 line on top, and story 7
+# the convergence line below the Stop outcome.
 PAUSED_LINE = "PAUSED"
+STOP_LINE = "STOP"
+STARTING_LINE = "STARTING"
 RUN_LINE = "RUN"
-LINE_KINDS = (PAUSED_LINE, RUN_LINE)
+LINE_KINDS = (PAUSED_LINE, STOP_LINE, STARTING_LINE, RUN_LINE)
+
+# The helpers/routing_jobs.py Stop outcomes that show a line (AC-3.8,
+# AC-3.13); this module cannot import routing_jobs, and
+# OutcomeTextCoverageTest keeps the two in step. STOP_ACCEPTED,
+# STOP_ALREADY_ENDED and STOP_RELOAD show none, so a newer one clears an
+# earlier line.
+STOP_LINE_OUTCOMES = (
+    "STOP_NOT_STARTED_YET",
+    "STOP_ABOUT_TO_END",
+    "STOP_STILL_RUNNING",
+    "STOP_REFUSED",
+)
 
 # The rating prompt opens on a transition into one of these. StopFailed
 # behaves like Stopped (AC-3.10); a Failed run does not ask for a rating.
@@ -65,10 +90,21 @@ class RunProgress:
 @dataclass(frozen=True)
 class CardLine:
     """The card's status line: a kind from LINE_KINDS and what its sentence
-    needs (the pause deadline, or a RunProgress)."""
+    needs (the pause deadline, the Stop's (outcome, message), the Starting
+    sentence, or a RunProgress)."""
 
     kind: str
     value: Any
+
+
+class LastStop(NamedTuple):
+    """The panel's last Stop answer: a helpers/routing_jobs.py Stop outcome,
+    the server's message, and the board status the panel knew at the
+    answer."""
+
+    outcome: str
+    message: str
+    status: Optional[str]
 
 
 @dataclass(frozen=True)
@@ -134,13 +170,44 @@ def run_progress(board: Any, now: datetime) -> Optional[RunProgress]:
     return RunProgress(seconds_left, budget, budget * Decimal(seconds_left) / length)
 
 
+def keep_last_stop(last_stop: Optional[LastStop], board: Any) -> Optional[LastStop]:
+    """`last_stop` while `board` still reads the status it had at the Stop's
+    answer, else None.
+
+    The panel runs it on every applied board read, so once the status moved
+    an outcome line never comes back: "The run is about to end." stays off
+    the next run on the same board.
+    """
+    if last_stop is None or board is None:
+        return last_stop
+    return last_stop if board.board_status == last_stop.status else None
+
+
+def _stop_line(board: Any, last_stop: Optional[LastStop]) -> Optional[CardLine]:
+    """The last Stop's outcome line, only while the board status equals the
+    status at its answer and the outcome has a sentence (AC-3.8, AC-3.13)."""
+    if (
+        last_stop is None
+        or last_stop.outcome not in STOP_LINE_OUTCOMES
+        or board.board_status != last_stop.status
+    ):
+        return None
+    return CardLine(STOP_LINE, (last_stop.outcome, last_stop.message))
+
+
 def card_state(
-    board: Any, now: datetime, unreadable: Optional[str] = None
+    board: Any,
+    now: datetime,
+    unreadable: Optional[str] = None,
+    stop_in_flight: bool = False,
+    last_stop: Optional[LastStop] = None,
 ) -> CardState:
     """The card for the last board read; `board` None before any read.
 
     `unreadable` (story 8: the board can no longer be read) gives New Job
-    whatever the last read said, also with no read at all.
+    whatever the last read said, also with no read at all. `stop_in_flight`
+    keeps Stop disabled from the click until its answer (AC-3.13), and
+    `last_stop` gives the outcome line of the last Stop's answer.
     """
     if unreadable is not None:
         return CardState(None, NEW_JOB, button_enabled=True)
@@ -159,23 +226,40 @@ def card_state(
         )
 
     status_word = board.board_status
-    took_budget = _budget(board.budget_workflow()) is not None
     if board.is_running():
+        # A Stop is only sent on a running card, so its outcome line shows
+        # only there: a Stopping or finished card never reads "Try Stop
+        # again".
+        line = _stop_line(board, last_stop)
         progress = run_progress(board, now)
-        line = CardLine(RUN_LINE, progress) if progress is not None else None
+        if line is None and progress is not None:
+            line = CardLine(RUN_LINE, progress)
         return CardState(
-            status_word, STOP, button_enabled=True, budget_note=took_budget, line=line
+            status_word,
+            STOP,
+            button_enabled=not stop_in_flight,
+            budget_note=_budget(board.budget_workflow()) is not None,
+            line=line,
         )
     if board.is_starting():
+        # AC-3.8: the server refuses a Stop until the run starts. No credits
+        # clause in the note: Stop cannot return anything yet.
         return CardState(
-            status_word, STOP, button_enabled=True, budget_note=took_budget
+            status_word,
+            STOP,
+            line=CardLine(STARTING_LINE, STARTING_STOP_TEXT),
+            tooltip=STARTING_STOP_TEXT,
         )
+    if board.is_stopping():
+        # AC-3.9: no time or credits line until the board leaves
+        # StopRequested.
+        return CardState(STOPPING_STATUS_WORD, STOP)
     if board.is_finished():
         # StopFailed included (AC-3.10, D-2).
         return CardState(status_word, NEW_JOB, button_enabled=True)
     if board.is_pre_run():
         return CardState(status_word, NONE)
-    # StopRequested, or a status this plugin does not know: Stop, disabled.
+    # A status this plugin does not know: Stop, disabled.
     return CardState(status_word, STOP)
 
 

@@ -25,7 +25,7 @@ import time
 from typing import Callable, Optional
 
 from .board_read_gate import next_read_stamp
-from .contracts import ACTIVE_STATES, Revision
+from .contracts import ACTIVE_STATES, FAST_POLL_STATES, Revision
 
 ACTIVE_POLL_INTERVAL_SECONDS = 5
 IDLE_POLL_INTERVAL_SECONDS = 60
@@ -166,16 +166,21 @@ class SolutionSync:
         )
 
     def poll_interval_seconds(self) -> int:
+        """The active rate while a run starts, goes or stops (StopRequested,
+        AC-3.9), and inside a Cooper turn's window; the idle rate otherwise."""
         if time.time() < self._poll_until:
             return ACTIVE_POLL_INTERVAL_SECONDS
-        if self._board and self._board.board_status in ACTIVE_STATES:
+        if self._board and self._board.board_status in FAST_POLL_STATES:
             return ACTIVE_POLL_INTERVAL_SECONDS
         return IDLE_POLL_INTERVAL_SECONDS
 
     def auto_render_allowed(self) -> bool:
         """Only where the user implicitly asked for it: just after a Cooper turn,
         or during a job they started. A background tick must never overwrite the
-        open board - loading a solution is destructive and has no undo."""
+        open board - loading a solution is destructive and has no undo.
+
+        ACTIVE_STATES, not FAST_POLL_STATES: a run the user stopped
+        (StopRequested) renders nothing unasked."""
         if not self._baseline_set:
             return False
         if time.time() < self._poll_until:

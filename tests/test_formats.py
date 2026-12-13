@@ -276,6 +276,52 @@ class StartOutcomeTextTest(unittest.TestCase):
         )
 
 
+class StopOutcomeTextTest(unittest.TestCase):
+    def test_texts(self):
+        # AC-3.8, AC-3.13: each Stop outcome's line word for word; no line
+        # for an accepted Stop, a run that already ended or a reload; a
+        # refusal shows the server's message.
+        self.assertEqual(
+            formats.stop_outcome_text("STOP_NOT_STARTED_YET"),
+            "The run has not started yet. Try Stop again in a few seconds.",
+        )
+        self.assertEqual(
+            formats.stop_outcome_text("STOP_ABOUT_TO_END"), "The run is about to end."
+        )
+        self.assertEqual(
+            formats.stop_outcome_text("STOP_STILL_RUNNING"),
+            "We couldn't reach DeepPCB to stop the run. It is still running and "
+            "spending credits. Try Stop again.",
+        )
+        for outcome in ("STOP_ACCEPTED", "STOP_ALREADY_ENDED", "STOP_RELOAD"):
+            with self.subTest(outcome=outcome):
+                self.assertIsNone(formats.stop_outcome_text(outcome))
+                self.assertIsNone(formats.stop_outcome_text(outcome, "Ignored."))
+        self.assertEqual(
+            formats.stop_outcome_text(
+                "STOP_REFUSED", "User is not allowed to perform this action"
+            ),
+            "User is not allowed to perform this action",
+        )
+        # The fixed sentences ignore a message.
+        self.assertEqual(
+            formats.stop_outcome_text("STOP_ABOUT_TO_END", "Ignored."),
+            "The run is about to end.",
+        )
+
+    def test_refused_empty_message(self):
+        # Story AC (copy approved at the plan challenge, 2026-12-11): a
+        # refused Stop with no server message, a 401 with no body for
+        # example.
+        self.assertEqual(
+            formats.stop_outcome_text("STOP_REFUSED"),
+            "Could not stop the run. Try again.",
+        )
+        self.assertEqual(
+            formats.stop_outcome_text("STOP_REFUSED", ""), formats.STOP_REFUSED_TEXT
+        )
+
+
 class OutcomeTextCoverageTest(unittest.TestCase):
     def test_start_outcomes(self):
         # AC-2.2 to AC-2.11: every start outcome routing_jobs returns has its
@@ -298,11 +344,42 @@ class OutcomeTextCoverageTest(unittest.TestCase):
                     self.assertNotIn(outcome, text)
                     self.assertNotIn("Errors.", text)
 
+    def test_stop_outcomes(self):
+        # AC-3.8, AC-3.13: every Stop outcome routing_jobs returns has its
+        # entry here, so a new outcome cannot reach the card with no text;
+        # the outcomes with a sentence are the ones run_card shows a line
+        # for, and no text holds a code or a status.
+        self.assertEqual(len(routing_jobs.STOP_OUTCOMES), 7)
+        for outcome in routing_jobs.STOP_OUTCOMES:
+            for message in ("", "Not allowed."):
+                with self.subTest(outcome=outcome, message=message):
+                    text = formats.stop_outcome_text(outcome, message)
+                    self.assertEqual(
+                        text is not None, outcome in run_card.STOP_LINE_OUTCOMES
+                    )
+                    self.assertNotIn(outcome, text or "")
+                    self.assertNotIn("Errors.", text or "")
+                    line = run_card.CardLine(run_card.STOP_LINE, (outcome, message))
+                    self.assertEqual(formats.card_line_text(line), text or "")
+        self.assertTrue(
+            set(run_card.STOP_LINE_OUTCOMES) <= set(routing_jobs.STOP_OUTCOMES)
+        )
+        # The panel reloads the board exactly for the outcomes with no line,
+        # but never for STOP_STILL_RUNNING, whose line asks to Stop again.
+        for outcome in routing_jobs.STOP_OUTCOMES:
+            with self.subTest(outcome=outcome):
+                self.assertEqual(
+                    routing_jobs.StopResult(outcome).reloads,
+                    outcome not in run_card.STOP_LINE_OUTCOMES,
+                )
+
     def test_card_lines(self):
-        # AC-3.1, AC-3.11: every line kind run_card gives has its sentence,
-        # so a new kind cannot reach the card with no text.
+        # AC-3.1, AC-3.8, AC-3.11, AC-3.13: every line kind run_card gives
+        # has its sentence, so a new kind cannot reach the card with no text.
         values = {
             run_card.PAUSED_LINE: datetime(2026, 12, 13, 12, 8, tzinfo=timezone.utc),
+            run_card.STOP_LINE: ("STOP_ABOUT_TO_END", ""),
+            run_card.STARTING_LINE: run_card.STARTING_STOP_TEXT,
             run_card.RUN_LINE: run_card.RunProgress(505, None, None),
         }
         self.assertEqual(set(values), set(run_card.LINE_KINDS))

@@ -438,6 +438,59 @@ class BoardSubmitResponseTest(unittest.TestCase):
                 self.assertEqual(response.message, "")
 
 
+class BoardStopResponseTest(unittest.TestCase):
+    def test_from_result(self):
+        # AC-3.8, AC-3.13, F-6: the Stop's answer keeps the status, the code
+        # and the server's message, and never raises.
+        accepted = contracts.BoardStopResponse.from_result(confirm_result(202, ""))
+        self.assertTrue(accepted.success)
+        self.assertEqual(accepted.status, 202)
+        self.assertIsNone(accepted.error_code)
+        self.assertEqual(accepted.message, "")
+
+        # The spec's 3 refusal codes, bodies as JSON text (API Endpoints, Stop
+        # a run).
+        for code in (
+            "Board.Errors.BoardRunHasNotStarted",
+            "Board.Errors.BoardIsAboutToFinishProcessing",
+            "Board.Errors.BoardWorkflowMustBeRunning",
+        ):
+            with self.subTest(code=code):
+                text = json.dumps({"errorCode": code, "errorMessage": "Refused."})
+                response = contracts.BoardStopResponse.from_result(
+                    confirm_result(409, text)
+                )
+                self.assertFalse(response.success)
+                self.assertEqual(response.status, 409)
+                self.assertEqual(response.error_code, code)
+                self.assertEqual(response.message, "Refused.")
+
+        # eqx X-4: a board the key cannot see keeps the server's sentence.
+        refused = contracts.BoardStopResponse.from_result(
+            confirm_result(
+                403,
+                '{"errorCode": "Common.Errors.NotAuthorized",'
+                ' "errorMessage": "User is not allowed to perform this action"}',
+            )
+        )
+        self.assertEqual(refused.error_code, "Common.Errors.NotAuthorized")
+        self.assertEqual(refused.message, "User is not allowed to perform this action")
+
+        # A gateway 504 with no body, and the synthetic answers make_request
+        # builds for a timeout or a dead network: no error_code key at all.
+        for result in (
+            confirm_result(504, ""),
+            {"status": 408, "success": False, "response": "Request timed out."},
+            {"status": 503, "success": False, "response": "Connection failed: x"},
+        ):
+            with self.subTest(status=result["status"]):
+                response = contracts.BoardStopResponse.from_result(result)
+                self.assertFalse(response.success)
+                self.assertEqual(response.status, result["status"])
+                self.assertIsNone(response.error_code)
+                self.assertEqual(response.message, "")
+
+
 class WorkflowTest(unittest.TestCase):
     def test_credits_reserved_decimal(self):
         # AC-2.10, FR-6: the entry's reserved credits stay exact; an entry
@@ -548,8 +601,8 @@ class BudgetWorkflowTest(unittest.TestCase):
 
 class BoardPredicatesTest(unittest.TestCase):
     def test_statuses(self):
-        # FR-7, AC-2.10, AC-3.10: each server status answers one predicate;
-        # StopRequested answers none.
+        # FR-7, AC-2.10, AC-3.9, AC-3.10: each server status answers one
+        # predicate; a status this plugin does not know answers none.
         expected = {
             "Pending": "is_pre_run",
             "Starting": "is_starting",
@@ -559,9 +612,16 @@ class BoardPredicatesTest(unittest.TestCase):
             "StopFailed": "is_finished",
             "Failed": "is_finished",
             "Done": "is_finished",
-            "StopRequested": None,
+            "StopRequested": "is_stopping",
+            "SomethingNew": None,
         }
-        predicates = ("is_pre_run", "is_starting", "is_running", "is_finished")
+        predicates = (
+            "is_pre_run",
+            "is_starting",
+            "is_running",
+            "is_finished",
+            "is_stopping",
+        )
         for status, true_one in expected.items():
             board = board_from_text(json.dumps({"boardStatus": status}))
             for name in predicates:

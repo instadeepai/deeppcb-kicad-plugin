@@ -163,16 +163,12 @@ class DeepPCBClient:
         )
 
     def stop_board(self, board_id: str) -> BoardStopResponse:
+        """Stop the board's run, sent once. Never raises: the parsing lives in
+        BoardStopResponse.from_result."""
         result = http_helpers.stop_board(
             board_id=board_id, swagger_url=self._base_url, api_key=self._api_key
         )
-        return BoardStopResponse(
-            status=result["status"],
-            success=result.get("success", False),
-            message=result["response"] if result.get("success") else "",
-            error=result.get("error")
-            or (result["response"] if not result.get("success") else None),
-        )
+        return BoardStopResponse.from_result(result)
 
     def resume_board(
         self, board_id: str, timeout: int, job_type: str

@@ -13,14 +13,16 @@
 # limitations under the License.
 
 """Starting a routing job: send the confirm once, then wait for the run to
-leave Starting (AC-2.2 to AC-2.11, D-10, F-6).
+leave Starting (AC-2.2 to AC-2.11, D-10, F-6). Stopping a run: send the Stop
+once and map its answer (AC-3.8, AC-3.13, F-6).
 
 Standard library only, with no wx and no package-relative import, so the
 tests load it by path and drive it with a fake client and a fake clock.
-Boards and confirm answers arrive duck-typed (contracts.DeepPCBBoard,
-contracts.BoardSubmitResponse), and the panel composes the modules. The
-board's own predicates (is_pre_run, is_starting, is_running) hold the status
-vocabulary (FR-7), so this module keeps no copy of it.
+Boards and confirm and Stop answers arrive duck-typed (contracts.DeepPCBBoard,
+contracts.BoardSubmitResponse, contracts.BoardStopResponse), and the panel
+composes the modules. The board's own predicates (is_pre_run, is_starting,
+is_running, is_finished, is_stopping) hold the status vocabulary (FR-7), so
+this module keeps no copy of it.
 """
 
 import time
@@ -81,10 +83,53 @@ BOARD_CANT_BE_CONFIRMED_CODE = "Board.Errors.BoardCantBeConfirmed"
 # RunBudgetErrors.cs AcceptTermsForWelcomeCredits); melqart matches it too.
 TERMS_SENTENCE = "accept the Terms of Service to receive your welcome credits"
 
+# Stop outcomes. The server took the Stop: the board reads StopRequested next
+# (AC-3.9).
+STOP_ACCEPTED = "STOP_ACCEPTED"
+# 409 BoardRunHasNotStarted: the run is still Starting (AC-3.8).
+STOP_NOT_STARTED_YET = "STOP_NOT_STARTED_YET"
+# 409 BoardIsAboutToFinishProcessing: within 10 s of the run's end (AC-3.8).
+STOP_ABOUT_TO_END = "STOP_ABOUT_TO_END"
+# 409 BoardWorkflowMustBeRunning: a double click, a run that just ended, or a
+# Stop from Cooper; the panel reloads the board with no line (AC-3.13).
+STOP_ALREADY_ENDED = "STOP_ALREADY_ENDED"
+# A lost answer, and the read-back shows the run still going or fails
+# (AC-3.13).
+STOP_STILL_RUNNING = "STOP_STILL_RUNNING"
+# A lost answer, and the read-back shows Starting or a status this plugin
+# does not know: the panel reloads the board with no line, since the
+# Starting card already says why Stop is off (AC-3.8).
+STOP_RELOAD = "STOP_RELOAD"
+# Any other refusal, with the server's message (eqx X-4: a board the key
+# cannot see answers Common.Errors.NotAuthorized).
+STOP_REFUSED = "STOP_REFUSED"
+
+STOP_OUTCOMES = (
+    STOP_ACCEPTED,
+    STOP_NOT_STARTED_YET,
+    STOP_ABOUT_TO_END,
+    STOP_ALREADY_ENDED,
+    STOP_STILL_RUNNING,
+    STOP_RELOAD,
+    STOP_REFUSED,
+)
+
+# The panel reads the board after these (AC-3.9, AC-3.13). STOP_STILL_RUNNING
+# leaves Stop enabled with its line, and a refusal changed nothing.
+STOP_RELOAD_OUTCOMES = (STOP_ACCEPTED, STOP_ALREADY_ENDED, STOP_RELOAD)
+
+# The Stop's 409 codes, in anakin's guard order
+# (InstaDeep.Anakin/Boards/Application/Commands/StopBoardProcessingCommand.cs).
+_STOP_CONFLICTS = {
+    "Board.Errors.BoardWorkflowMustBeRunning": STOP_ALREADY_ENDED,
+    "Board.Errors.BoardRunHasNotStarted": STOP_NOT_STARTED_YET,
+    "Board.Errors.BoardIsAboutToFinishProcessing": STOP_ABOUT_TO_END,
+}
+
 RUN_START_TIMEOUT_SECONDS = 300
-# Each board read here gives up after this long, on the session that never
-# replays: the shared one would hold a slow or 5xx read for about 2 minutes
-# with no update to the progress dialog.
+# Each board read here (the start's reads and the Stop's read-back) gives up
+# after this long, on the session that never replays: the shared one would
+# hold a slow or 5xx read for about 2 minutes.
 START_READ_TIMEOUT_SECONDS = 10
 WAIT_READ_INTERVAL_SECONDS = 1
 
@@ -131,11 +176,12 @@ class RoutingJobResult:
 
 
 def is_uncertain(status: Optional[int]) -> bool:
-    """Whether a confirm answer leaves the start unknown (AC-2.9).
+    """Whether a confirm or Stop answer leaves the outcome unknown (AC-2.9,
+    AC-3.13).
 
     408, 495, 500 and above, or no status: a timeout, a network or TLS
     failure (the synthetic answers http_helpers.make_request builds) or a
-    server error. The confirm may have reached the server.
+    server error. The request may have reached the server.
     """
     return status is None or status in (408, 495) or status >= 500
 
@@ -306,3 +352,46 @@ def _wait_for_start(
             )
         sleep(WAIT_READ_INTERVAL_SECONDS)
         board = None
+
+
+@dataclass(frozen=True)
+class StopResult:
+    outcome: str
+    # The server's errorMessage for STOP_REFUSED, "" when absent or for any
+    # other outcome: never a code, a status or a raw body (AC-3.13).
+    message: str = ""
+
+    @property
+    def reloads(self) -> bool:
+        """Whether the panel reads the board after this answer."""
+        return self.outcome in STOP_RELOAD_OUTCOMES
+
+
+def stop_run(client: Any, board_id: str) -> StopResult:
+    """Send the Stop once and map its answer (AC-3.8, AC-3.13, F-6).
+
+    A 2xx is STOP_ACCEPTED; the 3 409 codes map through _STOP_CONFLICTS. A
+    lost answer (is_uncertain) reads the board once, never a second Stop:
+    StopRequested, a finished status or Pending (the run is over) count as
+    stopped; Running, ReceivingRevisions or a failed read give
+    STOP_STILL_RUNNING; any other status, Starting included, STOP_RELOAD.
+    Any other answer is STOP_REFUSED with the server's message.
+    """
+    answer = client.stop_board(board_id)
+    if answer.success:
+        return StopResult(STOP_ACCEPTED)
+    if is_uncertain(answer.status):
+        return StopResult(_stop_read_back(_read_board(client, board_id)))
+    if answer.status == 409 and answer.error_code in _STOP_CONFLICTS:
+        return StopResult(_STOP_CONFLICTS[answer.error_code])
+    return StopResult(STOP_REFUSED, answer.message or "")
+
+
+def _stop_read_back(board: Any) -> str:
+    """The outcome of a lost Stop answer from the one board read after it;
+    `board` None when the read failed."""
+    if board is None or board.is_running():
+        return STOP_STILL_RUNNING
+    if board.is_stopping() or board.is_finished() or board.is_pre_run():
+        return STOP_ACCEPTED
+    return STOP_RELOAD

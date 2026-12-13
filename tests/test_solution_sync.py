@@ -161,6 +161,34 @@ class BaselineTest(unittest.TestCase):
         self.assertEqual(recorder.posts[1][1], 1)
 
 
+class StopRequestedPollTest(unittest.TestCase):
+    def test_stop_requested_polls_fast_without_auto_render(self):
+        # AC-3.9: while the board is StopRequested the panel refreshes at its
+        # active rate; a stopped run never renders a revision unasked.
+        response = board_response("StopRequested", (0, 1))
+        recorder = Recorder(response)
+        recorder.sync.set_baseline(response.board)
+        self.assertEqual(
+            recorder.sync.poll_interval_seconds(),
+            sync_module.ACTIVE_POLL_INTERVAL_SECONDS,
+        )
+        self.assertFalse(recorder.sync.auto_render_allowed())
+
+    def test_stop_requested_tick_shortens_the_idle_wait(self):
+        # AC-3.9 (story 5 review C-2): a tick that brings StopRequested to a
+        # board seeded idle makes the next wait 5 s, not 60 s.
+        idle = board_response("Stopped", (0,))
+        sync = Recorder(board_response("StopRequested", (0,))).sync
+        sync.set_baseline(idle.board)
+        self.assertEqual(
+            sync.poll_interval_seconds(), sync_module.IDLE_POLL_INTERVAL_SECONDS
+        )
+        sync.tick()
+        self.assertEqual(
+            sync.poll_interval_seconds(), sync_module.ACTIVE_POLL_INTERVAL_SECONDS
+        )
+
+
 class FailedDownloadTest(unittest.TestCase):
     def test_failed_download_reaches_the_panel(self):
         # Story AC, NFH-3 (review C-1): the tick claims a revision it may

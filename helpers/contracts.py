@@ -212,9 +212,9 @@ ACTIVE_STATES = RUNNING_STATES + STARTING_STATES
 TERMINAL_STATES = ("Stopped", "StopFailed", "Failed", "Done")
 # A Stop the server took, until the run ends (AC-3.9).
 STOPPING_STATES = ("StopRequested",)
-# Story 6 points poll_interval_seconds (helpers/solution_sync.py) at these
-# (AC-3.9); until then the fast poll reads ACTIVE_STATES. Auto-render and Stop
-# stay on ACTIVE_STATES.
+# poll_interval_seconds (helpers/solution_sync.py) polls at the active rate on
+# these (AC-3.9). Auto-render stays on ACTIVE_STATES, and Stop on the board
+# predicates, so a stopping run enables neither.
 FAST_POLL_STATES = ACTIVE_STATES + STOPPING_STATES
 
 
@@ -293,6 +293,9 @@ class DeepPCBBoard:
 
     def is_finished(self) -> bool:
         return self.board_status in TERMINAL_STATES
+
+    def is_stopping(self) -> bool:
+        return self.board_status in STOPPING_STATES
 
     def get_latest_revision(self) -> Optional[Revision]:
         if self.workflows and self.workflows[-1].revisions:
@@ -488,10 +491,34 @@ class BoardSubmitResponse:
 
 @dataclass
 class BoardStopResponse:
+    """The Stop's answer (PATCH /boards/{id}/stop): 202 with no body, or a
+    refusal (AC-3.8, AC-3.13)."""
+
     status: int
     success: bool
+    # The server's errorMessage, "" when absent: never a code or a raw body.
     message: str = ""
     error: Optional[str] = None
+    # The body's errorCode on a non-2xx answer, e.g.
+    # "Board.Errors.BoardWorkflowMustBeRunning".
+    error_code: Optional[str] = None
+
+    @staticmethod
+    def from_result(result: dict) -> "BoardStopResponse":
+        """Build the response from a `make_request` result. Never raises,
+        also for the synthetic 408, 495 and 503 answers, which carry no
+        error fields (challenge I-6)."""
+        status = result.get("status", 0)
+        if result.get("success"):
+            return BoardStopResponse(status=status, success=True)
+        message = result.get("error_message")
+        return BoardStopResponse(
+            status=status,
+            success=False,
+            message=message if isinstance(message, str) else "",
+            error=result.get("response") or "",
+            error_code=result.get("error_code"),
+        )
 
 
 @dataclass

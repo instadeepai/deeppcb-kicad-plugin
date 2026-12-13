@@ -95,6 +95,34 @@ DO_NOT_EDIT_TEXT = (
 # AC-3.7: the note adds this when the run took a budget.
 STOP_RETURNS_CREDITS_TEXT = "Stop returns the unused credits."
 
+# AC-3.8: a Stop refused while the run has not started, or about to end.
+STOP_NOT_STARTED_YET_TEXT = (
+    "The run has not started yet. Try Stop again in a few seconds."
+)
+STOP_ABOUT_TO_END_TEXT = "The run is about to end."
+
+# AC-3.13: a lost Stop answer, and the run still going.
+STOP_STILL_RUNNING_TEXT = (
+    "We couldn't reach DeepPCB to stop the run. It is still running and spending "
+    "credits. Try Stop again."
+)
+
+# A refused Stop whose answer holds no message, a 401 with no body for
+# example (copy approved at the plan challenge, 2026-12-11).
+STOP_REFUSED_TEXT = "Could not stop the run. Try again."
+
+# Keyed by the Stop outcomes helpers/routing_jobs.py returns; None where the
+# card shows no line (the panel reloads the board). STOP_REFUSED shows the
+# server's message, so stop_outcome_text builds it.
+_STOP_OUTCOME_TEXTS = {
+    "STOP_ACCEPTED": None,
+    "STOP_ALREADY_ENDED": None,
+    "STOP_RELOAD": None,
+    "STOP_NOT_STARTED_YET": STOP_NOT_STARTED_YET_TEXT,
+    "STOP_ABOUT_TO_END": STOP_ABOUT_TO_END_TEXT,
+    "STOP_STILL_RUNNING": STOP_STILL_RUNNING_TEXT,
+}
+
 # Keyed by the start outcomes helpers/routing_jobs.py returns. "" where no
 # sentence of this module shows: the run started or ended (no dialog), or the
 # dialog shows the server's message. NOT_STARTED and STILL_STARTING embed the
@@ -291,6 +319,18 @@ def do_not_edit_text(budget_note: bool) -> str:
     return DO_NOT_EDIT_TEXT
 
 
+def stop_outcome_text(outcome: str, message: str = "") -> Optional[str]:
+    """The card's line for a Stop outcome (AC-3.8, AC-3.13); None for an
+    outcome that shows none.
+
+    STOP_REFUSED shows the server's message, or "Could not stop the run. Try
+    again." when it is empty. No text holds a code or a status.
+    """
+    if outcome == "STOP_REFUSED":
+        return message or STOP_REFUSED_TEXT
+    return _STOP_OUTCOME_TEXTS[outcome]
+
+
 def card_line_text(line: Any, tz: Optional[tzinfo] = None) -> str:
     """The sentence of a helpers/run_card.py CardLine; "" for no line.
 
@@ -300,6 +340,12 @@ def card_line_text(line: Any, tz: Optional[tzinfo] = None) -> str:
         return ""
     if line.kind == "PAUSED":
         return paused_text(line.value, tz)
+    if line.kind == "STOP":
+        outcome, message = line.value
+        return stop_outcome_text(outcome, message) or ""
+    if line.kind == "STARTING":
+        # run_card holds the sentence: the disabled Stop's tooltip shows it too.
+        return line.value
     if line.kind == "RUN":
         return run_line(line.value)
     raise ValueError(f"no card line text for {line.kind!r}")
