@@ -60,13 +60,21 @@ class FakeClient:
         return self.response
 
 
+class StampingClient(FakeClient):
+    """Takes a stamp while the read is out, as a panel read started then would."""
+
+    def check_board_status(self, board_id):
+        self.stamp_during_read = gate_module.next_read_stamp()
+        return self.response
+
+
 class Recorder:
     """Stands in for the panel; the sink runs each post at once."""
 
-    def __init__(self, response):
+    def __init__(self, response, client=None):
         self.posts = []
         self.sync = sync_module.SolutionSync(
-            FakeClient(response),
+            client or FakeClient(response),
             "board-1",
             "proj",
             "unused-directory",
@@ -112,14 +120,16 @@ class NoBaselineTickTest(unittest.TestCase):
 class TickStampTest(unittest.TestCase):
     def test_tick_posts_the_stamp_taken_before_its_read(self):
         # Story 1 AC: the panel orders a tick's answer against its own reads
-        # by this stamp, so it must be taken before the read goes out.
-        recorder = Recorder(board_response("Stopped", (0,)))
+        # by this stamp, so it must be taken before the read goes out: a
+        # panel read that starts while the tick's read is out stamps higher.
+        client = StampingClient(board_response("Stopped", (0,)))
+        recorder = Recorder(client.response, client)
         before = gate_module.next_read_stamp()
         recorder.sync.tick()
-        after = gate_module.next_read_stamp()
         kind, _response, stamp = recorder.posts[0]
         self.assertEqual(kind, "status")
-        self.assertTrue(before < stamp < after)
+        self.assertLess(before, stamp)
+        self.assertLess(stamp, client.stamp_during_read)
 
 
 if __name__ == "__main__":
