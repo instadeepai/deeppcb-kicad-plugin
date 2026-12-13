@@ -15,6 +15,7 @@
 import json
 import unittest
 from decimal import Decimal
+from unittest import mock
 
 from module_loader import REPO_ROOT, load
 
@@ -213,16 +214,19 @@ class StartRoutingJobTest(unittest.TestCase):
                 self.assertNotIn(100, [percent for percent, _ in progress])
 
     def test_pending_again_returns_credits(self):
-        # AC-2.10: a board that turns Pending again (the synthetic fixture
-        # holds the given-up entry) never started; its credits come back.
+        # AC-2.10: a board that turns Pending again (the synthetic fixture)
+        # never started; the confirm's reserved credits come back. The
+        # fixture's given-up entry reserves another amount, so the test fails
+        # if the refund line ever reads it instead of the confirm.
         text = PENDING_AGAIN_FIXTURE.read_text(encoding="utf-8")
         result, _, _, progress = self.start(
-            accepted(), [board_read("Starting"), read(text)]
+            accepted('{"run": {"creditsReserved": 30.0}}'),
+            [board_read("Starting"), read(text)],
         )
         self.assertEqual(result.outcome, routing_jobs.NOT_STARTED)
         self.assertEqual(result.board_status, "Pending")
-        self.assertEqual(result.credits_reserved, Decimal("45.0"))
-        self.assertEqual(
+        self.assertEqual(result.credits_reserved, Decimal("30.0"))
+        self.assertNotEqual(
             result.credits_reserved,
             contracts.parse_json(text)["workflow"]["creditsReserved"],
         )
@@ -231,7 +235,7 @@ class StartRoutingJobTest(unittest.TestCase):
         self.assertNotIn(100, [percent for percent, _ in progress])
         self.assertEqual(
             formats.start_outcome_text(result.outcome, result.credits_reserved),
-            "The run could not start. Its 45 credits are back in your balance.",
+            "The run could not start. Its 30 credits are back in your balance.",
         )
 
     def test_free_run_has_no_credits_clause(self):
@@ -256,6 +260,7 @@ class StartRoutingJobTest(unittest.TestCase):
             accepted(), [board_read("Starting")]
         )
         self.assertEqual(result.outcome, routing_jobs.STILL_STARTING)
+        self.assertEqual(result.board_status, "Starting")
         self.assertEqual(result.credits_reserved, Decimal("45.0"))
         self.assertTrue(result.submitted)
         self.assertEqual(clock.now - 1000.0, 300)
@@ -266,6 +271,8 @@ class StartRoutingJobTest(unittest.TestCase):
             accepted(), [failed_read()], read_seconds=10
         )
         self.assertEqual(result.outcome, routing_jobs.STILL_STARTING)
+        # Every read failed, so no status was read.
+        self.assertIsNone(result.board_status)
         self.assertEqual(result.credits_reserved, Decimal("45.0"))
         self.assertGreaterEqual(clock.now - 1000.0, 300)
         self.assertLess(clock.now - 1000.0, 300 + 11)
@@ -324,8 +331,8 @@ class StartRoutingJobTest(unittest.TestCase):
                 self.assertEqual(len(client.read_calls), 1)
 
     def test_definitive_refusal_reads_no_board(self):
-        # AC-2.2, AC-2.5, AC-2.6, AC-2.8, AC-2.11: a definitive answer maps
-        # through classify_confirm and reads no board.
+        # AC-1.8, AC-2.2, AC-2.5, AC-2.6, AC-2.8, AC-2.11: a definitive
+        # answer maps through classify_confirm and reads no board.
         cases = (
             (refused(400, INSUFFICIENT_BODY), routing_jobs.INSUFFICIENT_CREDITS),
             (
@@ -352,7 +359,7 @@ class StartRoutingJobTest(unittest.TestCase):
                 ),
                 routing_jobs.ALREADY_STARTED,
             ),
-            (refused(401, ""), routing_jobs.REFUSED),
+            (refused(401, ""), routing_jobs.KEY_REFUSED),
             (
                 refused(
                     400,
@@ -361,6 +368,7 @@ class StartRoutingJobTest(unittest.TestCase):
                 ),
                 routing_jobs.REFUSED,
             ),
+            (refused(403, ""), routing_jobs.KEY_REFUSED),
         )
         for confirm, outcome in cases:
             with self.subTest(outcome=outcome, status=confirm.status):
@@ -493,8 +501,58 @@ class ClassifyConfirmTest(unittest.TestCase):
                 self.assertEqual(
                     routing_jobs.classify_confirm(answer(status, code)), outcome
                 )
+        # AC-1.8 (review D-4): a 401 or 403 refuses the key, empty body or
+        # not, whatever its code.
+        for status in (401, 403):
+            with self.subTest(status=status):
+                self.assertEqual(
+                    routing_jobs.classify_confirm(refused(status, "")),
+                    routing_jobs.KEY_REFUSED,
+                )
+                self.assertEqual(
+                    routing_jobs.classify_confirm(
+                        answer(status, "Board.Errors.CantGetBoard")
+                    ),
+                    routing_jobs.KEY_REFUSED,
+                )
+
+
+class StartOutcomeTest(unittest.TestCase):
+    def board(self, status: str):
+        return contracts.DeepPCBBoard.from_dict(
+            contracts.parse_json(board_text(status))
+        )
+
+    def test_follows_contracts_vocabulary(self):
+        # FR-7, AC-2.10 (review S-3, D-5): the wait reads the status through
+        # the board's predicates, so contracts' tuples are the only list.
+        cases = (
+            [(status, None) for status in contracts.STARTING_STATES]
+            + [(status, routing_jobs.STARTED) for status in contracts.RUNNING_STATES]
+            + [
+                (status, routing_jobs.NOT_STARTED)
+                for status in contracts.PRE_RUN_STATES
+            ]
+            + [(status, routing_jobs.ENDED) for status in contracts.TERMINAL_STATES]
+            + [("StopRequested", routing_jobs.ENDED)]
+        )
+        for status, outcome in cases:
+            with self.subTest(status=status):
+                self.assertEqual(
+                    routing_jobs.start_outcome(self.board(status)), outcome
+                )
+
+    def test_new_running_status_reaches_the_wait(self):
+        # Review D-5: a running status added to contracts alone reads as
+        # STARTED, never ENDED.
+        running = contracts.RUNNING_STATES + ("Resuming",)
+        with mock.patch.object(contracts, "RUNNING_STATES", running):
+            self.assertEqual(
+                routing_jobs.start_outcome(self.board("Resuming")),
+                routing_jobs.STARTED,
+            )
         self.assertEqual(
-            routing_jobs.classify_confirm(refused(401, "")), routing_jobs.REFUSED
+            routing_jobs.start_outcome(self.board("Resuming")), routing_jobs.ENDED
         )
 
 

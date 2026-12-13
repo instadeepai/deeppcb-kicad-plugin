@@ -18,7 +18,9 @@ leave Starting (AC-2.2 to AC-2.11, D-10, F-6).
 Standard library only, with no wx and no package-relative import, so the
 tests load it by path and drive it with a fake client and a fake clock.
 Boards and confirm answers arrive duck-typed (contracts.DeepPCBBoard,
-contracts.BoardSubmitResponse), and the panel composes the modules.
+contracts.BoardSubmitResponse), and the panel composes the modules. The
+board's own predicates (is_pre_run, is_starting, is_running) hold the status
+vocabulary (FR-7), so this module keeps no copy of it.
 """
 
 import time
@@ -42,6 +44,8 @@ INSUFFICIENT_CREDITS = "INSUFFICIENT_CREDITS"
 INVALID_BUDGET = "INVALID_BUDGET"
 # 409 ConcurrencyConflict: the balance changed at the same moment (AC-2.6).
 BALANCE_CHANGED = "BALANCE_CHANGED"
+# 401 or 403: DeepPCB refused the API key, AC-1.8's sentence (review D-4).
+KEY_REFUSED = "KEY_REFUSED"
 # Any other refusal (AC-2.11).
 REFUSED = "REFUSED"
 # A lost confirm answer, and the board still Pending or unreadable (AC-2.9).
@@ -56,6 +60,7 @@ START_OUTCOMES = (
     INSUFFICIENT_CREDITS,
     INVALID_BUDGET,
     BALANCE_CHANGED,
+    KEY_REFUSED,
     REFUSED,
     UNCONFIRMED,
 )
@@ -75,10 +80,6 @@ BOARD_CANT_BE_CONFIRMED_CODE = "Board.Errors.BoardCantBeConfirmed"
 # whose welcome credits wait on the Terms (InstaDeep.Anakin/Boards/Contract/
 # RunBudgetErrors.cs AcceptTermsForWelcomeCredits); melqart matches it too.
 TERMS_SENTENCE = "accept the Terms of Service to receive your welcome credits"
-
-PENDING = "Pending"
-STARTING = "Starting"
-RUNNING_STATES = ("Running", "ReceivingRevisions")
 
 RUN_START_TIMEOUT_SECONDS = 300
 # Each board read here gives up after this long, on the session that never
@@ -141,7 +142,10 @@ def is_uncertain(status: Optional[int]) -> bool:
 
 def classify_confirm(response: Any) -> str:
     """The outcome of a definitive confirm refusal (AC-2.2, AC-2.5, AC-2.6,
-    AC-2.8, AC-2.11)."""
+    AC-2.8, AC-2.11). A 401 or 403 refuses the key, whatever its code, as
+    for the estimate read (AC-1.8)."""
+    if response.status in (401, 403):
+        return KEY_REFUSED
     code = response.error_code
     if response.status == 400 and code == INSUFFICIENT_BALANCE_CODE:
         return INSUFFICIENT_CREDITS
@@ -157,12 +161,11 @@ def classify_confirm(response: Any) -> str:
 def start_outcome(board: Any) -> Optional[str]:
     """None while the board is Starting; STARTED for Running or
     ReceivingRevisions; NOT_STARTED for Pending; ENDED for anything else."""
-    status = board.board_status
-    if status == STARTING:
+    if board.is_starting():
         return None
-    if status in RUNNING_STATES:
+    if board.is_running():
         return STARTED
-    if status == PENDING:
+    if board.is_pre_run():
         return NOT_STARTED
     return ENDED
 
@@ -251,7 +254,7 @@ def _read_back(
     """The one board read after a lost confirm answer (AC-2.9)."""
     board = _read_board(client, board_id)
     progress(WAIT_START_PERCENT, WAITING_TEXT)
-    if board is None or board.board_status == PENDING:
+    if board is None or board.is_pre_run():
         return RoutingJobResult(
             outcome=UNCONFIRMED,
             board_status=board.board_status if board is not None else None,
@@ -277,12 +280,15 @@ def _wait_for_start(
     started_at = clock()
     reserved = _positive(reserved)
     reserved_known = reserved is not None
+    # The last status a read gave; None while every read failed.
+    last_status = None
     while True:
         if board is None:
             board = _read_board(client, board_id)
             progress(_wait_percent(clock() - started_at), WAITING_TEXT)
         if board is not None:
-            if not reserved_known and board.board_status == STARTING:
+            last_status = board.board_status
+            if not reserved_known and board.is_starting():
                 reserved = _reserved_credits(board)
                 reserved_known = True
             outcome = start_outcome(board)
@@ -295,7 +301,7 @@ def _wait_for_start(
         if clock() - started_at >= RUN_START_TIMEOUT_SECONDS:
             return RoutingJobResult(
                 outcome=STILL_STARTING,
-                board_status=STARTING,
+                board_status=last_status,
                 credits_reserved=reserved,
             )
         sleep(WAIT_READ_INTERVAL_SECONDS)

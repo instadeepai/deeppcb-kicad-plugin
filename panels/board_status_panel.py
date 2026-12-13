@@ -37,9 +37,6 @@ from ..helpers import DeepPCBClient, DeepPCBBoard
 from ..helpers import formats, routing_jobs, run_budget
 from ..helpers.board_read_gate import BoardReadGate, PanelRead
 from ..helpers.contracts import (
-    ACTIVE_STATES,
-    PRE_RUN_STATES,
-    TERMINAL_STATES,
     BoardStatusResponse,
     Revision,
     RunEstimateResponse,
@@ -71,6 +68,7 @@ START_OUTCOME_DIALOGS = {
     routing_jobs.NOT_STARTED: (formats.START_REFUSED_TITLE, wx.ICON_WARNING),
     routing_jobs.INVALID_BUDGET: (formats.START_REFUSED_TITLE, wx.ICON_WARNING),
     routing_jobs.BALANCE_CHANGED: (formats.START_REFUSED_TITLE, wx.ICON_WARNING),
+    routing_jobs.KEY_REFUSED: (formats.START_REFUSED_TITLE, wx.ICON_WARNING),
     routing_jobs.REFUSED: (formats.START_REFUSED_TITLE, wx.ICON_ERROR),
     routing_jobs.UNCONFIRMED: (START_DIALOG_TITLE, wx.ICON_WARNING),
     routing_jobs.STILL_STARTING: (START_DIALOG_TITLE, wx.ICON_INFORMATION),
@@ -750,9 +748,9 @@ class BoardStatusPanel(KiCadDockablePanel):
             self._set_routing_setup_visible(False)
             return
 
-        board_status = self.deeppcb_board.board_status
+        board = self.deeppcb_board
 
-        if board_status in ACTIVE_STATES:
+        if board.is_running() or board.is_starting():
             self._set_routing_setup_visible(False)
             self.stop_resume_btn.SetLabel("Stop")
             self.stop_resume_btn.Enable(True)
@@ -762,7 +760,7 @@ class BoardStatusPanel(KiCadDockablePanel):
             if not self.loading_animation.IsShown():
                 self.loading_animation.Show()
                 self.loading_animation.Play()
-        elif board_status in TERMINAL_STATES:
+        elif board.is_finished():
             self._set_routing_setup_visible(False)
             self.stop_resume_btn.SetLabel("New Job")
             self.stop_resume_btn.Enable(True)
@@ -772,7 +770,7 @@ class BoardStatusPanel(KiCadDockablePanel):
             if self.loading_animation.IsShown():
                 self.loading_animation.Stop()
                 self.loading_animation.Hide()
-        elif board_status in PRE_RUN_STATES:
+        elif board.is_pre_run():
             self._set_routing_setup_visible(True)
             self.stop_resume_btn.Hide()
             if self.info_label.IsShown():
@@ -796,6 +794,8 @@ class BoardStatusPanel(KiCadDockablePanel):
         """Resize the AUI pane when rows appear or go, or a wrapped line changes.
 
         Resizing the pane on every tick would fight the user's own resizing.
+        The Short by line never wraps, so only its row's visibility counts:
+        its amount changes with each digit typed (review D-1).
         """
         layout_key = (
             self.routing_setup_panel.IsShown(),
@@ -804,7 +804,6 @@ class BoardStatusPanel(KiCadDockablePanel):
             self.pending_solution_label.IsShown(),
             tuple(window.IsShown() for window in self._budget_widgets()),
             self.budget_error_label.GetLabel(),
-            self.short_by_label.GetLabel(),
             self.estimate_failure_label.GetLabel(),
             self.too_large_label.GetLabel(),
             self.ineligible_label.GetLabel(),
@@ -824,12 +823,12 @@ class BoardStatusPanel(KiCadDockablePanel):
         if not self.deeppcb_board:
             return
 
-        board_status = self.deeppcb_board.board_status
+        board = self.deeppcb_board
 
-        # These must be the same tuples update_stop_resume_button labels the
-        # button from, or the button reads "New Job" (or "Stop") and silently
-        # does nothing.
-        if board_status in ACTIVE_STATES:
+        # These must be the same predicates update_stop_resume_button labels
+        # the button from, or the button reads "New Job" (or "Stop") and
+        # silently does nothing.
+        if board.is_running() or board.is_starting():
             try:
                 response = self.client.stop_board(self.board_id)
                 if response.success:
@@ -845,7 +844,7 @@ class BoardStatusPanel(KiCadDockablePanel):
                     f"Error stopping board: {str(e)}", "Error", wx.OK | wx.ICON_ERROR
                 )
 
-        elif board_status in TERMINAL_STATES:
+        elif board.is_finished():
             self._request_new_board()
 
     def on_upload_again(self, event):
@@ -1092,6 +1091,9 @@ class BoardStatusPanel(KiCadDockablePanel):
             style=wx.PD_APP_MODAL | wx.PD_AUTO_HIDE | wx.PD_SMOOTH,
         )
         self._start_in_progress = True
+        # An owed estimate read would change the block under the dialog; the
+        # closing board read reads the estimate again (review D-2).
+        self._stop_owed_estimate_timer()
         self._refresh_budget_block()
 
         def on_progress(percent: int, message: str) -> None:
@@ -1123,6 +1125,14 @@ class BoardStatusPanel(KiCadDockablePanel):
         self._destroy_quietly(progress)
         if self._is_gone():
             return
+        # Destroy closes the dialog at the next idle, and on Windows its
+        # native window stays on screen until then: an outcome dialog opened
+        # now would show over it, and its late close would turn the frame
+        # back on under a modal one (review C-1). The yield lets it close;
+        # _start_in_progress still holds board reads and renders meanwhile.
+        wx.YieldIfNeeded()
+        if self._is_gone():
+            return
         try:
             if result.submitted:
                 self._sync.bump_window()
@@ -1133,17 +1143,21 @@ class BoardStatusPanel(KiCadDockablePanel):
             self._report_start_result(result)
         finally:
             self._start_in_progress = False
-            held, self._held_render = self._held_render, None
-            if held is not None:
-                self._render_revision(*held)
-            self._refresh_budget_block()
-            if result.submitted:
-                # Off until the read shows the run.
-                self.start_routing_btn.Enable(False)
-            # One read: its Pending answer reads the estimate again after a
-            # refusal (AC-2.5, AC-2.6, EC-1), and it follows a run that
-            # started (AC-2.8, AC-2.10).
-            self._request_board_read()
+            # The panel may have gone while a modal outcome dialog showed
+            # (R-9).
+            if not self._is_gone():
+                held, self._held_render = self._held_render, None
+                if held is not None:
+                    self._render_revision(*held)
+                # Writes a lowered budget too (_offer_credits).
+                self._refresh_budget_block()
+                if result.submitted:
+                    # Off until the read shows the run.
+                    self.start_routing_btn.Enable(False)
+                # One read: its Pending answer reads the estimate again after
+                # a refusal (AC-2.5, AC-2.6, EC-1), and it follows a run that
+                # started (AC-2.8, AC-2.10).
+                self._request_board_read()
 
     def _report_start_result(self, result) -> None:
         """The outcome dialog (AC-2.2 to AC-2.11). No dialog prints a status
@@ -1183,10 +1197,13 @@ class BoardStatusPanel(KiCadDockablePanel):
         )
         choice = dialog.ShowModal()
         dialog.Destroy()
+        # The panel may have gone while the modal dialog showed (R-9).
+        if self._is_gone():
+            return
         if choice == ID_LOWER_BUDGET and lower_to is not None:
             # Sets the field and starts nothing; it counts as typed (AC-2.4).
+            # _on_start_done's closing refresh writes it (review D-3).
             self._budget_field.set_lowered(lower_to)
-            self._refresh_budget_block()
 
     @staticmethod
     def _destroy_quietly(dialog) -> None:

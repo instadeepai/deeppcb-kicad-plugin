@@ -36,5 +36,21 @@ class ShouldExcludeTest(unittest.TestCase):
                 self.assertFalse(build_package.should_exclude(REPO_ROOT / name))
 
 
+class PatchConfigUrlsTest(unittest.TestCase):
+    def test_web_links_follow_the_base_url(self):
+        # FR-8 (review S-4): a test build pointed at eqx opens the eqx web
+        # app from Buy credits and Open DeepPCB web app, since every web link
+        # derives from BASE_URL, the one address the build rewrites.
+        eqx = "https://app.eqx.example"
+        text = (REPO_ROOT / "config.py").read_text(encoding="utf-8")
+        patched = build_package.patch_config_urls(text, eqx, eqx + "/api/v1")
+        config = {}
+        exec(compile(patched, "config.py", "exec"), config)
+        self.assertEqual(config["BASE_URL"], eqx)
+        for name in ("CREDITS_URL", "BOARDS_URL", "INTEGRATION_URL"):
+            with self.subTest(name=name):
+                self.assertTrue(config[name].startswith(eqx + "/"), config[name])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -188,8 +188,9 @@ class RoutingEligibility:
         )
 
 
-# Board status vocabulary, shared by the panel, the sync policy and the board
-# predicates below. The server never sends "Created" (FR-7).
+# Board status vocabulary, shared by the sync policy and the board predicates
+# below, which the panel and routing_jobs read. The server never sends
+# "Created" (FR-7).
 PRE_RUN_STATES = ("Pending",)
 STARTING_STATES = ("Starting",)
 RUNNING_STATES = ("Running", "ReceivingRevisions")

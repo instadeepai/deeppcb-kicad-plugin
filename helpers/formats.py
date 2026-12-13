@@ -59,7 +59,8 @@ RUN_PAYS_TEXT = (
     "improving."
 )
 
-# AC-1.8: the estimate read answered 401 or 403 (no Retry).
+# AC-1.8: the estimate read answered 401 or 403 (no Retry). The confirm's
+# 401 or 403 shows it too (review D-4).
 KEY_REFUSED_TEXT = "DeepPCB refused the API key. Check it under Settings."
 
 # AC-1.8: any other estimate failure (with Retry).
@@ -88,7 +89,8 @@ START_REFUSED_TITLE = "Could not start routing"
 # Keyed by the start outcomes helpers/routing_jobs.py returns. "" where no
 # sentence of this module shows: the run started or ended (no dialog), or the
 # dialog shows the server's message. NOT_STARTED and STILL_STARTING embed the
-# reserved credits, so start_outcome_text builds them.
+# reserved credits, so start_outcome_text builds them. A refused key gets
+# AC-1.8's sentence, which names the next step (review D-4).
 _START_OUTCOME_TEXTS = {
     "STARTED": "",
     "ENDED": "",
@@ -98,6 +100,7 @@ _START_OUTCOME_TEXTS = {
     "REFUSED": "",
     "BALANCE_CHANGED": BALANCE_CHANGED_TEXT,
     "UNCONFIRMED": UNCONFIRMED_TEXT,
+    "KEY_REFUSED": KEY_REFUSED_TEXT,
 }
 
 # Keyed by the failure kinds helpers/run_budget.py EstimateView holds.
@@ -210,7 +213,8 @@ def lower_budget_text(credits: Any) -> str:
 
 
 def start_outcome_text(outcome: str, credits_reserved: Any) -> str:
-    """The sentence a start outcome's dialog shows (AC-2.6, AC-2.9, AC-2.10).
+    """The sentence a start outcome's dialog shows (AC-1.8, AC-2.6, AC-2.9,
+    AC-2.10).
 
     NOT_STARTED and STILL_STARTING drop the credits clause when
     `credits_reserved` is None (a free run, or none known). "" for an

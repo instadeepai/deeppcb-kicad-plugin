@@ -268,6 +268,11 @@ class StartOutcomeTextTest(unittest.TestCase):
         self.assertEqual(
             formats.start_outcome_text("UNCONFIRMED", None), formats.UNCONFIRMED_TEXT
         )
+        # AC-1.8 (review D-4): a refused key names its next step.
+        self.assertEqual(
+            formats.start_outcome_text("KEY_REFUSED", None),
+            "DeepPCB refused the API key. Check it under Settings.",
+        )
 
 
 class OutcomeTextCoverageTest(unittest.TestCase):
@@ -281,8 +286,9 @@ class OutcomeTextCoverageTest(unittest.TestCase):
             routing_jobs.STILL_STARTING,
             routing_jobs.BALANCE_CHANGED,
             routing_jobs.UNCONFIRMED,
+            routing_jobs.KEY_REFUSED,
         }
-        self.assertEqual(len(routing_jobs.START_OUTCOMES), 10)
+        self.assertEqual(len(routing_jobs.START_OUTCOMES), 11)
         for outcome in routing_jobs.START_OUTCOMES:
             for credits in (Decimal("45.0"), None):
                 with self.subTest(outcome=outcome, credits=credits):
