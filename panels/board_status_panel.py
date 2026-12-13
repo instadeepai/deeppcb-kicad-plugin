@@ -19,6 +19,7 @@ This panel monitors the board status without blocking the main KiCad view.
 It integrates directly into KiCad's interface as a dockable panel.
 """
 
+import threading
 import traceback
 
 import wx
@@ -38,6 +39,7 @@ from ..helpers.contracts import (
     ACTIVE_STATES,
     PRE_RUN_STATES,
     TERMINAL_STATES,
+    BoardStatusResponse,
     Revision,
 )
 from ..helpers.solution_sync import SolutionSync
@@ -88,6 +90,13 @@ class BoardStatusPanel(KiCadDockablePanel):
         self._user_selected_revision: Optional[str] = None
         self._last_seen_status: Optional[str] = None
         self._last_layout_key = None
+        # Panel board reads (open, Refresh, after Start, after Stop, after a
+        # key change) run on workers; each takes a number, and an answer older
+        # than the newest one applied is dropped.
+        self._read_seq = 0
+        self._applied_read_seq = 0
+        self._reads_in_flight = 0
+        self._first_read_landed = False
         self._sync = SolutionSync(
             self.client,
             board_id,
@@ -106,7 +115,50 @@ class BoardStatusPanel(KiCadDockablePanel):
 
         self._update_caption(f"DeepPCB Status (v{APP_VERSION})")
 
-        self.load_board_status()
+        # The card shows "Loading..." until this answer lands. The sync starts
+        # from its callback, so no tick runs before the baseline is set.
+        self._request_board_read()
+
+    def _request_board_read(self, report_errors=False) -> None:
+        """Read the board on a worker and apply the answer on the UI thread.
+
+        On the UI thread a dead network would freeze KiCad for the whole
+        request timeout.
+        """
+        client = self.client
+        api_key = client.api_key
+        board_id = self.board_id
+        self._read_seq += 1
+        seq = self._read_seq
+        self._reads_in_flight += 1
+
+        def _worker():
+            response = BoardStatusResponse(status=0, success=False)
+            try:
+                response = client.check_board_status(board_id)
+            except Exception as e:
+                print("[DeepPCB] board read failed:")
+                print(traceback.format_exc())
+                response = BoardStatusResponse(status=0, success=False, error=str(e))
+            finally:
+                # Always posted, so the in-flight count never outlives a crash.
+                wx.CallAfter(self._on_board_read, seq, api_key, response, report_errors)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_board_read(self, seq, api_key, response, report_errors) -> None:
+        self._reads_in_flight -= 1
+        if self._is_closing:
+            return
+        self._first_read_landed = True
+        # A read made with an old key, or overtaken by a newer read that has
+        # already been applied, must not repaint the card.
+        if api_key == self.client.api_key and seq > self._applied_read_seq:
+            self._applied_read_seq = seq
+            self.load_board_status(response, report_errors)
+        # Idempotent. Started here rather than in __init__, so no tick weighs
+        # revisions before a panel read could set the baseline, and a panel
+        # opened offline still polls.
         self._sync.start()
 
     def _update_caption(self, caption):
@@ -390,8 +442,11 @@ class BoardStatusPanel(KiCadDockablePanel):
 
         main_sizer.Add(button_sizer, 0, wx.ALL | wx.EXPAND, 5)
 
-    def load_board_status(self, board_status_response=None, report_errors=False):
-        """Load and display the current board status.
+    def load_board_status(self, response, report_errors=False):
+        """Display one board read: a panel read's answer, or the tick's.
+
+        Never reads the board itself; reads run on workers
+        (_request_board_read, SolutionSync.tick).
 
         report_errors is set only for user-initiated refreshes: a modal from a
         background tick would reappear every few seconds.
@@ -402,11 +457,6 @@ class BoardStatusPanel(KiCadDockablePanel):
         try:
             if not self.status_text or not self.status_text.GetParent():
                 return
-
-            if board_status_response is not None:
-                response = board_status_response
-            else:
-                response = self.client.check_board_status(self.board_id)
 
             if response.success and response.board:
                 self.deeppcb_board = response.board
@@ -580,7 +630,7 @@ class BoardStatusPanel(KiCadDockablePanel):
             try:
                 response = self.client.stop_board(self.board_id)
                 if response.success:
-                    self.load_board_status()
+                    self._request_board_read()
                 else:
                     wx.MessageBox(
                         f"Failed to stop board: {response.error}",
@@ -657,7 +707,7 @@ class BoardStatusPanel(KiCadDockablePanel):
             self._sync.bump_window()
         self._report_routing_result(result)
         if result.submitted:
-            self.load_board_status()
+            self._request_board_read()
         else:
             self.start_routing_btn.Enable(True)
 
@@ -706,6 +756,9 @@ class BoardStatusPanel(KiCadDockablePanel):
         if result == wx.ID_OK:
             self.api_key = load_api_key_from_config()
             self.client = DeepPCBClient(self.swagger_url, self.api_key)
+            # Reads with the new client; answers still in flight for the old
+            # key are dropped when they land.
+            self._request_board_read()
             # Cooper holds its own client.
             if self._on_api_key_changed:
                 try:
@@ -715,7 +768,11 @@ class BoardStatusPanel(KiCadDockablePanel):
                     pass
 
     def on_refresh(self, event):
-        self.load_board_status(report_errors=True)
+        # On a dead network each read holds until its timeout, and every
+        # extra click would queue one more error modal behind it.
+        if self._reads_in_flight:
+            return
+        self._request_board_read(report_errors=True)
 
     def on_open_chat(self, event):
         if self._on_open_chat_requested:
@@ -853,6 +910,11 @@ class BoardStatusPanel(KiCadDockablePanel):
             return
 
         self._sync.bump_window()
+        # Before the first panel read lands there is no baseline, and a tick
+        # would offer the revision already on the canvas as a new solution.
+        # That read starts the sync itself.
+        if not self._first_read_landed:
+            return
         self._sync.tick_now()
         self._sync.start()
 

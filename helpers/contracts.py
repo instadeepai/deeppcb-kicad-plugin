@@ -12,8 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
+import re
 from datetime import datetime, timezone
-from typing import Optional, List
+from decimal import Decimal, InvalidOperation
+from typing import Any, Optional, List
 from dataclasses import dataclass, field
 
 
@@ -36,16 +39,63 @@ class CreateBoardRequest:
     request_id: Optional[str] = None
 
 
-def _parse_iso(value: Optional[str]) -> Optional[datetime]:
-    """ISO 8601 to an aware datetime, or None if absent or unreadable."""
-    if not value:
+def parse_json(text: str) -> Any:
+    """Parse a server body; every JSON number with a fraction becomes a Decimal.
+
+    Credits stay exact from the wire to the screen: a float holds 4.35 as
+    4.3499999..., which a balance floored to the cent shows as 4.34.
+    """
+    return json.loads(text, parse_float=Decimal)
+
+
+def to_credits(value: Any) -> Optional[Decimal]:
+    """A credit amount as a Decimal, or None if absent or not a number.
+
+    A float goes through its shortest repr, so 0.29 gives Decimal("0.29"),
+    never the binary expansion Decimal(0.29) would give.
+    """
+    if value is None or isinstance(value, bool):
         return None
-    text = value[:-1] + "+00:00" if value.endswith("Z") else value
+    if isinstance(value, float):
+        value = repr(value)
     try:
-        parsed = datetime.fromisoformat(text)
-    except ValueError:
+        amount = Decimal(value)
+    except (InvalidOperation, TypeError, ValueError):
         return None
-    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+    return amount if amount.is_finite() else None
+
+
+# .NET writes 0 to 7 fraction digits, and datetime.fromisoformat before
+# Python 3.11 accepts only 3 or 6, so the fraction is normalised here.
+_SERVER_TIME = re.compile(
+    r"(?P<base>\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2})"
+    r"(?:\.(?P<fraction>\d{1,9}))?"
+    r"(?P<zone>Z|[+-]\d{2}:\d{2})?"
+)
+
+
+def parse_server_time(text: Optional[str]) -> Optional[datetime]:
+    """A server timestamp as an aware UTC datetime, or None if absent or bad.
+
+    Accepts "Z", 0 to 9 fraction digits (cut or padded to 6) and an offset;
+    a timestamp with no zone is UTC.
+    """
+    if not isinstance(text, str):
+        return None
+    match = _SERVER_TIME.fullmatch(text.strip())
+    if not match:
+        return None
+    fraction = (match.group("fraction") or "")[:6].ljust(6, "0")
+    zone = match.group("zone") or "+00:00"
+    if zone == "Z":
+        zone = "+00:00"
+    try:
+        parsed = datetime.fromisoformat(f"{match.group('base')}.{fraction}{zone}")
+        return parsed.astimezone(timezone.utc)
+    except (ValueError, OverflowError):
+        # Out-of-range fields ("2026-13-40..."), or an offset that moves
+        # year 1 or 9999 past the calendar.
+        return None
 
 
 @dataclass
@@ -60,7 +110,7 @@ class Revision:
         result = data.get("result") or {}
         return Revision(
             revision_number=data.get("revisionNumber", 0),
-            created_on=_parse_iso(result.get("createdOn")),
+            created_on=parse_server_time(result.get("createdOn")),
         )
 
     def is_new_since(self, handled: Optional["Revision"]) -> bool:
@@ -151,6 +201,8 @@ class BoardStatusResponse:
     board: Optional[DeepPCBBoard] = None
     error: Optional[str] = None
     raw_response: str = ""
+    # The body's errorCode on a non-2xx answer, e.g. "Board.Errors.BoardNotFound".
+    error_code: Optional[str] = None
 
 
 @dataclass

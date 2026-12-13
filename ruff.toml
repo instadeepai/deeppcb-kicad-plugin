@@ -1,0 +1,7 @@
+# The plugin runs on the Python KiCad ships, 3.8 at the oldest (CI's 3.8 entry).
+target-version = "py38"
+
+[lint]
+# A PEP 585 or 604 annotation (dict[str, int], int | None) without
+# `from __future__ import annotations` fails plugin load on 3.8.
+extend-select = ["FA102"]

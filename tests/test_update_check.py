@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import importlib.util
 import os
 import tempfile
 import time
@@ -20,10 +19,9 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-_MODULE_PATH = Path(__file__).resolve().parent.parent / "helpers" / "update_check.py"
-_spec = importlib.util.spec_from_file_location("update_check", _MODULE_PATH)
-uc = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(uc)
+from module_loader import load
+
+uc = load("helpers/update_check.py", "update_check")
 
 DAY = uc.CHECK_INTERVAL_SECONDS
 URL = "https://api.example.test/releases/latest"

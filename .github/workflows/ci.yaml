@@ -26,3 +26,39 @@ jobs:
 
       - name: Run pre-commit
         run: pre-commit run --all-files --verbose
+
+  unit-tests:
+    name: Unit Tests (Python ${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # ubuntu-latest has no 3.8 build; 24.04 still ships 3.8.18.
+          - python: "3.8"
+            os: ubuntu-24.04
+          # Ubuntu 24.04's system Python, which KiCad on Linux runs.
+          - python: "3.12"
+            os: ubuntu-latest
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Install test dependencies
+        run: python -m pip install requests
+
+      # The wx-free tests never load the panels and dialogs; compiling every
+      # file catches syntax newer than 3.8 in them too.
+      - name: Compile every file
+        if: matrix.python == '3.8'
+        run: python -m compileall -q .
+
+      # -s tests: discovery from the root would import the wx packages.
+      - name: Run unit tests
+        run: python -m unittest discover -s tests -v

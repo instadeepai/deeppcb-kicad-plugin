@@ -12,10 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import json
+from typing import Optional
 
 from . import http_helpers
 from .contracts import (
+    parse_json,
     CreateBoardRequest,
     DeepPCBBoard,
     BoardStatusResponse,
@@ -60,9 +61,20 @@ class DeepPCBClient:
             or (result["response"] if not result.get("success") else None),
         )
 
-    def check_board_status(self, board_id: str) -> BoardStatusResponse:
+    def check_board_status(
+        self, board_id: str, timeout: Optional[int] = None, retry: bool = True
+    ) -> BoardStatusResponse:
+        """Read the board. Never raises: a malformed body is a failed read.
+
+        timeout None keeps the default. retry=False reads on the session that
+        never replays, so a read inside a timed wait gives up on time.
+        """
         result = http_helpers.check_board_status(
-            board_id=board_id, swagger_url=self._base_url, api_key=self._api_key
+            board_id=board_id,
+            swagger_url=self._base_url,
+            api_key=self._api_key,
+            session=None if retry else http_helpers.get_no_retry_session(),
+            timeout=timeout,
         )
 
         board = None
@@ -70,9 +82,17 @@ class DeepPCBClient:
 
         if result.get("success"):
             try:
-                data = json.loads(result["response"])
+                data = parse_json(result["response"])
                 board = DeepPCBBoard.from_dict(data)
-            except (json.JSONDecodeError, KeyError) as e:
+            except (
+                ValueError,  # bad JSON (JSONDecodeError) or a bad number
+                TypeError,
+                AttributeError,  # a 200 body that is not a JSON object
+                ArithmeticError,  # a number Decimal cannot hold
+                KeyError,
+            ) as e:
+                # Raised past here, it would end SolutionSync.tick in its
+                # catch-all and the tick would drop with no trace.
                 error = f"Failed to parse board data: {str(e)}"
         else:
             error = result.get("error") or result["response"]
@@ -83,6 +103,7 @@ class DeepPCBClient:
             board=board,
             error=error,
             raw_response=result["response"],
+            error_code=result.get("error_code"),
         )
 
     def submit_board(

@@ -23,6 +23,7 @@ from typing import Dict, Any, Optional, Tuple
 import uuid
 
 from ..config import APP_VERSION
+from .contracts import parse_json
 
 
 DEFAULT_TIMEOUT = 30
@@ -176,17 +177,38 @@ def get_no_retry_session() -> requests.Session:
     return _no_retry_session
 
 
+def _parse_error_body(text: str) -> Optional[Dict[str, Any]]:
+    """A non-2xx body as a dict, credits as Decimal, or None if not a JSON object."""
+    try:
+        body = parse_json(text)
+    except (ValueError, TypeError, ArithmeticError):
+        # ValueError covers JSONDecodeError; ArithmeticError a number Decimal
+        # cannot hold.
+        return None
+    return body if isinstance(body, dict) else None
+
+
 def make_request(
     method: str,
     url: str,
     headers: Dict[str, str],
-    timeout: int = DEFAULT_TIMEOUT,
+    timeout: Optional[int] = DEFAULT_TIMEOUT,
     params: Optional[Dict] = None,
     json_data: Optional[Dict] = None,
     data: Optional[Dict] = None,
     files: Optional[list] = None,
+    session: Optional[requests.Session] = None,
 ) -> Dict[str, Any]:
-    session = get_session()
+    """Send one request; a timeout or network failure comes back as a result.
+
+    A non-2xx answer also carries `error_code`, `error_message` and
+    `error_body` from the body. The synthetic answers built below for a
+    timeout or a connection failure carry none of them.
+    """
+    session = session or get_session()
+    # requests waits forever on None, which would hang a worker for good.
+    if timeout is None:
+        timeout = DEFAULT_TIMEOUT
 
     try:
         response = session.request(
@@ -199,20 +221,22 @@ def make_request(
             files=files,
             timeout=timeout,
         )
-        response_text = response.text
-        if not (200 <= response.status_code < 300):
-            try:
-                error_data = json.loads(response_text)
-                if isinstance(error_data, dict) and "errorMessage" in error_data:
-                    response_text = error_data["errorMessage"]
-            except (json.JSONDecodeError, TypeError):
-                pass
-
-        return {
+        success = 200 <= response.status_code < 300
+        result = {
             "status": response.status_code,
-            "response": response_text,
-            "success": 200 <= response.status_code < 300,
+            "response": response.text,
+            "success": success,
         }
+        if not success:
+            error_body = _parse_error_body(response.text)
+            if error_body is not None and "errorMessage" in error_body:
+                result["response"] = error_body["errorMessage"]
+            result["error_code"] = error_body.get("errorCode") if error_body else None
+            result["error_message"] = (
+                error_body.get("errorMessage") if error_body else None
+            )
+            result["error_body"] = error_body
+        return result
     except requests.exceptions.Timeout:
         return {
             "status": 408,
@@ -280,10 +304,22 @@ def download_board(
     )
 
 
-def check_board_status(board_id: str, swagger_url: str, api_key: str) -> Dict[str, Any]:
+def check_board_status(
+    board_id: str,
+    swagger_url: str,
+    api_key: str,
+    session: Optional[requests.Session] = None,
+    timeout: Optional[int] = DEFAULT_TIMEOUT,
+) -> Dict[str, Any]:
     url = f"{swagger_url}/boards/{board_id}"
 
-    return make_request(method="GET", url=url, headers=build_headers(api_key))
+    return make_request(
+        method="GET",
+        url=url,
+        headers=build_headers(api_key),
+        timeout=timeout,
+        session=session,
+    )
 
 
 DEFAULT_MAX_BATCH_TIMEOUT = 30

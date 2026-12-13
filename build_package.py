@@ -103,7 +103,8 @@ def generate_metadata() -> dict:
 
 def should_exclude(path: Path) -> bool:
     """Check if a path should be excluded from the archive."""
-    if path == get_script_dir() / "tests":
+    # features/ holds local, git-excluded specs with internal detail (F-9).
+    if path in (get_script_dir() / "tests", get_script_dir() / "features"):
         return True
 
     exclude_patterns = [
@@ -118,6 +119,7 @@ def should_exclude(path: Path) -> bool:
         "CHANGELOG.md",
         "LICENSE",
         ".pre-commit-config.yaml",
+        "ruff.toml",
         ".ruff_cache",
         ".DS_Store",
         "Thumbs.db",
