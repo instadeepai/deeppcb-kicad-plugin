@@ -516,6 +516,14 @@ class BlockModeTest(unittest.TestCase):
         free = numbers(is_free=True)
         retry_in_flight = failed_view()
         retry_in_flight.on_begin()
+        refused_refresh = failed_view(run_budget.KEY_REFUSED)
+        refused_refresh.on_begin()
+        held_failed = loaded_view()
+        held_failed.on_begin()
+        held_failed.on_failure(run_budget.FAILED)
+        held_refused = loaded_view()
+        held_refused.on_begin()
+        held_refused.on_failure(run_budget.KEY_REFUSED)
         cases = (
             # The recorded cannot-route board beats every other state.
             ("ineligible, field", ineligible_board(), numbers(), loaded_view()),
@@ -532,7 +540,9 @@ class BlockModeTest(unittest.TestCase):
             ("no board read", None, None, run_budget.EstimateView()),
             ("first read", board(), None, run_budget.EstimateView()),
             ("first read in flight", board(), None, loading_view()),
+            # A failure stays the mode during the next read (AC-1.8).
             ("Retry in flight", board(), None, retry_in_flight),
+            ("refused, Refresh in flight", board(), None, refused_refresh),
             ("refused", board(), None, failed_view(run_budget.KEY_REFUSED)),
             ("failed", board(), None, failed_view()),
             # Held: free beats too large, too large beats the field.
@@ -545,7 +555,11 @@ class BlockModeTest(unittest.TestCase):
             ),
             ("too large", board(), too_large(), loaded_view()),
             ("field", board(), numbers(), loaded_view()),
+            # Held, but the board read has no numbers yet (FR-1, R-21): as
+            # with nothing held.
             ("held, no board numbers", board(), None, loaded_view()),
+            ("held, no board numbers, failed re-read", board(), None, held_failed),
+            ("held, no board numbers, refused re-read", board(), None, held_refused),
         )
         expected = {
             "ineligible, field": run_budget.INELIGIBLE,
@@ -556,7 +570,8 @@ class BlockModeTest(unittest.TestCase):
             "no board read": run_budget.LOADING,
             "first read": run_budget.LOADING,
             "first read in flight": run_budget.LOADING,
-            "Retry in flight": run_budget.LOADING,
+            "Retry in flight": run_budget.FAILED,
+            "refused, Refresh in flight": run_budget.KEY_REFUSED,
             "refused": run_budget.KEY_REFUSED,
             "failed": run_budget.FAILED,
             "free": run_budget.FREE,
@@ -564,12 +579,45 @@ class BlockModeTest(unittest.TestCase):
             "too large": run_budget.TOO_LARGE,
             "field": run_budget.FIELD,
             "held, no board numbers": run_budget.LOADING,
+            "held, no board numbers, failed re-read": run_budget.FAILED,
+            "held, no board numbers, refused re-read": run_budget.KEY_REFUSED,
         }
         for name, read, held, view in cases:
             with self.subTest(case=name):
                 self.assertEqual(
                     run_budget.block_mode(read, held, view), expected[name]
                 )
+
+    def test_failure_line_stays_during_the_next_read(self):
+        # AC-1.8, DEV-8: with no numbers to show, a failure keeps its line
+        # (and Retry for FAILED) while the next read runs, so the block
+        # neither blinks nor resizes the pane on every tick.
+        for failure, retry in (
+            (run_budget.FAILED, True),
+            (run_budget.KEY_REFUSED, False),
+        ):
+            for held in (False, True):
+                with self.subTest(failure=failure, held=held):
+                    view = loaded_view() if held else run_budget.EstimateView()
+                    view.on_begin()
+                    view.on_failure(failure)
+                    view.on_begin()
+                    mode = run_budget.block_mode(board(), None, view)
+                    self.assertEqual(
+                        run_budget.budget_view(mode, None, failure=view.failure),
+                        layout(failure_line=True, retry=retry),
+                    )
+
+    def test_unknown_failure_kind_reads_as_failed(self):
+        # A failure kind other than a refused key (story 8 may keep
+        # BOARD_UNREADABLE) still gives a mode budget_view shows a line for.
+        view = run_budget.EstimateView()
+        view.failure = run_budget.BOARD_UNREADABLE
+        mode = run_budget.block_mode(board(), None, view)
+        self.assertEqual(mode, run_budget.FAILED)
+        self.assertTrue(
+            run_budget.budget_view(mode, None, failure=view.failure).failure_line
+        )
 
     def test_reread_keeps_the_held_mode(self):
         # AC-1.8 (challenge I-2): a re-read or a failed re-read keeps the
@@ -643,8 +691,8 @@ class BudgetViewTest(unittest.TestCase):
             run_budget.budget_view(
                 run_budget.INELIGIBLE,
                 numbers(),
-                run_budget.FAILED,
-                run_budget.NOT_WHOLE,
+                failure=run_budget.FAILED,
+                error=run_budget.NOT_WHOLE,
             ),
             layout(reason_line=True, upload_again=True),
         )
@@ -676,7 +724,7 @@ class BudgetViewTest(unittest.TestCase):
             layout(recommended=True, balance=True, field=True, cap_note=True),
         )
         self.assertEqual(
-            run_budget.budget_view(run_budget.FIELD, above, run_budget.FAILED),
+            run_budget.budget_view(run_budget.FIELD, above, failure=run_budget.FAILED),
             layout(
                 recommended=True,
                 balance=True,
@@ -688,28 +736,40 @@ class BudgetViewTest(unittest.TestCase):
         )
 
     def test_loading(self):
-        # AC-1.8, FR-1: nothing but the block's fixed lines while loading,
-        # a failure from an earlier read included.
-        for failure in (None, run_budget.FAILED):
-            with self.subTest(failure=failure):
-                self.assertEqual(
-                    run_budget.budget_view(run_budget.LOADING, None, failure),
-                    layout(),
-                )
+        # FR-1: nothing but the block's fixed lines while loading. A failure
+        # the view still holds keeps its line (AC-1.8); block_mode gives no
+        # LOADING then, and budget_view does not hide it either.
+        self.assertEqual(run_budget.budget_view(run_budget.LOADING, None), layout())
+        self.assertEqual(
+            run_budget.budget_view(run_budget.LOADING, None, failure=run_budget.FAILED),
+            layout(failure_line=True, retry=True),
+        )
+        self.assertEqual(
+            run_budget.budget_view(
+                run_budget.LOADING, None, failure=run_budget.KEY_REFUSED
+            ),
+            layout(failure_line=True),
+        )
 
     def test_failed(self):
         # AC-1.8: with nothing held, only the failure line; Retry for FAILED,
         # none for a refused key.
         self.assertEqual(
-            run_budget.budget_view(run_budget.FAILED, None, run_budget.FAILED),
+            run_budget.budget_view(run_budget.FAILED, None, failure=run_budget.FAILED),
             layout(failure_line=True, retry=True),
         )
         self.assertEqual(
             run_budget.budget_view(
-                run_budget.KEY_REFUSED, None, run_budget.KEY_REFUSED
+                run_budget.KEY_REFUSED, None, failure=run_budget.KEY_REFUSED
             ),
             layout(failure_line=True),
         )
+
+    def test_failure_and_error_are_keyword_only(self):
+        # A third positional argument (story 4's shortfall, say) cannot land
+        # in `failure` and show a blank failure line under the field.
+        with self.assertRaises(TypeError):
+            run_budget.budget_view(run_budget.FIELD, numbers(), Decimal("5"))
 
 
 class CheckBudgetTest(unittest.TestCase):

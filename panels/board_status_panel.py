@@ -328,7 +328,7 @@ class BoardStatusPanel(KiCadDockablePanel):
             # state needs 370 px, and each single block state fits a 420 px
             # tall pane (the cap note 389 px, story 3 harness). Combined
             # states (an AC-1.4 message, the cap note and a failure line with
-            # Retry: 433 px) raise the AUI pane's MinSize to the sizer's
+            # Retry: 438 px) raise the AUI pane's MinSize to the sizer's
             # (DEV-17).
             grid.Add(
                 window, 0, wx.LEFT | wx.RIGHT | wx.TOP | wx.ALIGN_CENTER_VERTICAL, 5
@@ -364,8 +364,8 @@ class BoardStatusPanel(KiCadDockablePanel):
         field_notes.Add(self.budget_hint_label, 0, wx.LEFT | wx.RIGHT | wx.TOP, 5)
         setup_sizer.Add(field_notes, 0, wx.LEFT | wx.RIGHT, 5)
 
-        # Retry carries no vertical border, so the row is as tall as the
-        # button and an AC-1.4 message plus this row still fit 420 px.
+        # Retry sits 5 px under the row above it, as every other row does,
+        # Upload again included; it carries no bottom border.
         failure_row = wx.BoxSizer(wx.HORIZONTAL)
         self.estimate_failure_label = wx.StaticText(parent, label="")
         self.retry_estimate_btn = wx.Button(parent, label="Retry")
@@ -377,7 +377,10 @@ class BoardStatusPanel(KiCadDockablePanel):
             5,
         )
         failure_row.Add(
-            self.retry_estimate_btn, 0, wx.LEFT | wx.ALIGN_CENTER_VERTICAL, 5
+            self.retry_estimate_btn,
+            0,
+            wx.LEFT | wx.TOP | wx.ALIGN_CENTER_VERTICAL,
+            5,
         )
         setup_sizer.Add(failure_row, 0, wx.LEFT | wx.RIGHT, 5)
 
@@ -403,24 +406,29 @@ class BoardStatusPanel(KiCadDockablePanel):
         self.routing_setup_panel.Hide()
         main_sizer.Add(self.routing_setup_panel, 0, wx.ALL | wx.EXPAND, 5)
 
-    def _budget_widgets(self):
-        """The budget block's rows that come and go with its state."""
+    def _budget_rows(self):
+        """The budget block's rows that come and go with its state, each with
+        the run_budget.BudgetView flag that shows it. One list for both the
+        visibility (_refresh_budget_block) and the layout key, so a new row
+        cannot reach one and miss the other."""
         return (
-            self.recommended_label,
-            self.recommended_value,
-            self.balance_label,
-            self.balance_value,
-            self.budget_label,
-            self.budget_input,
-            self.admin_run_label,
-            self.too_large_label,
-            self.ineligible_label,
-            self.upload_again_btn,
-            self.budget_error_label,
-            self.cap_note_label,
-            self.budget_hint_label,
-            self.estimate_failure_label,
-            self.retry_estimate_btn,
+            ((self.recommended_label, self.recommended_value), "recommended"),
+            ((self.balance_label, self.balance_value), "balance"),
+            ((self.budget_label, self.budget_input, self.budget_hint_label), "field"),
+            ((self.budget_error_label,), "error"),
+            ((self.cap_note_label,), "cap_note"),
+            ((self.admin_run_label,), "admin_line"),
+            ((self.too_large_label,), "too_large_line"),
+            ((self.ineligible_label,), "reason_line"),
+            ((self.upload_again_btn,), "upload_again"),
+            ((self.estimate_failure_label,), "failure_line"),
+            ((self.retry_estimate_btn,), "retry"),
+        )
+
+    def _budget_widgets(self):
+        """Every widget of the budget block's rows (_budget_rows)."""
+        return tuple(
+            window for windows, _flag in self._budget_rows() for window in windows
         )
 
     @staticmethod
@@ -935,7 +943,9 @@ class BoardStatusPanel(KiCadDockablePanel):
             # Never SetValue: it fires EVT_TEXT, and this text would count
             # as typed.
             self.budget_input.ChangeValue(check.write)
-        shown = run_budget.budget_view(mode, numbers, view.failure, check.error)
+        shown = run_budget.budget_view(
+            mode, numbers, failure=view.failure, error=check.error
+        )
 
         # Texts first, for every row that has data; the flags decide which
         # rows show.
@@ -960,29 +970,16 @@ class BoardStatusPanel(KiCadDockablePanel):
             )
         self._set_text(self.budget_error_label, error_text, wrap=True)
         reason = board.routing_eligibility.reason if board is not None else None
-        self._set_text(self.ineligible_label, reason or "", wrap=True)
+        # The server's text: an "&" in it is a character, not a mnemonic.
+        self._set_text(self.ineligible_label, reason or "", wrap=True, literal=True)
         self._set_text(
             self.estimate_failure_label,
             formats.estimate_failure_text(view.failure),
             wrap=True,
         )
 
-        for windows, visible in (
-            ((self.recommended_label, self.recommended_value), shown.recommended),
-            ((self.balance_label, self.balance_value), shown.balance),
-            (
-                (self.budget_label, self.budget_input, self.budget_hint_label),
-                shown.field,
-            ),
-            ((self.budget_error_label,), shown.error),
-            ((self.cap_note_label,), shown.cap_note),
-            ((self.admin_run_label,), shown.admin_line),
-            ((self.too_large_label,), shown.too_large_line),
-            ((self.ineligible_label,), shown.reason_line),
-            ((self.upload_again_btn,), shown.upload_again),
-            ((self.estimate_failure_label,), shown.failure_line),
-            ((self.retry_estimate_btn,), shown.retry),
-        ):
+        for windows, flag in self._budget_rows():
+            visible = getattr(shown, flag)
             for window in windows:
                 window.Show(visible)
         self.retry_estimate_btn.Enable(not view.fetching)
@@ -993,13 +990,20 @@ class BoardStatusPanel(KiCadDockablePanel):
         return check
 
     @staticmethod
-    def _set_text(label, text: str, wrap: bool = False) -> None:
+    def _set_text(label, text: str, wrap: bool = False, literal: bool = False) -> None:
         """Relabel only on a change: the tick refreshes the block every few
-        seconds."""
+        seconds.
+
+        literal: show `text` as it is. SetLabel reads "&" as a mnemonic marker
+        and drops it, so server text goes through SetLabelText.
+        """
         if getattr(label, "_deeppcb_text", None) == text:
             return
         label._deeppcb_text = text
-        label.SetLabel(text)
+        if literal:
+            label.SetLabelText(text)
+        else:
+            label.SetLabel(text)
         if wrap:
             label.Wrap(BUDGET_TEXT_WRAP)
 

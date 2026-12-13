@@ -37,7 +37,7 @@ BOARD_UNREADABLE = "BOARD_UNREADABLE"
 FAILED = "FAILED"
 
 # block_mode results, besides KEY_REFUSED and FAILED above, which name the
-# block with a failed read and nothing held.
+# block with a failed read and no numbers to show.
 INELIGIBLE = "INELIGIBLE"
 LOADING = "LOADING"
 FREE = "FREE"
@@ -255,8 +255,8 @@ class EstimateView:
     """The run estimate the block shows for the current API key.
 
     A re-read keeps the held estimate on screen with Start off. LOADING shows
-    only while nothing is held. A failed re-read keeps the field and rows and
-    adds the failure line under them.
+    only while nothing is held and no read failed (block_mode). A failed
+    re-read keeps the field and rows and adds the failure line under them.
     """
 
     def __init__(self):
@@ -305,19 +305,21 @@ def block_mode(board: Any, numbers: Optional[BudgetNumbers], view: EstimateView)
     cannot route the board, AC-1.13), LOADING, KEY_REFUSED, FAILED, FREE
     (AC-1.7), TOO_LARGE (the minimum passes the cap, AC-1.6), FIELD.
 
-    LOADING, KEY_REFUSED and FAILED apply only while `view` holds no estimate
-    for the key: a re-read or a failed re-read keeps the held mode, and
-    budget_view adds the failure line under it. LOADING also covers a held
-    estimate on a board read with no numbers yet (FR-1).
+    LOADING, KEY_REFUSED and FAILED apply only while the block has no numbers:
+    `view` holds no estimate for the key, or the board read has none yet
+    (FR-1). LOADING then needs no failed read either, so the failure line
+    and Retry stay on screen during the next read (AC-1.8). With numbers, a
+    re-read or a failed re-read keeps the held mode, and budget_view adds the
+    failure line under it.
     """
     if board is not None and not board.routing_eligibility.is_valid:
         return INELIGIBLE
-    if view.estimate is None:
-        if view.fetching or view.failure is None:
+    if view.estimate is None or numbers is None:
+        if view.failure is None:
             return LOADING
-        return view.failure
-    if numbers is None:
-        return LOADING
+        # Every failure but a refused key reads as FAILED, so a new failure
+        # kind never yields a mode budget_view does not know.
+        return KEY_REFUSED if view.failure == KEY_REFUSED else FAILED
     if numbers.is_free:
         return FREE
     if numbers.minimum > numbers.cap:
@@ -390,17 +392,20 @@ class BudgetView:
 def budget_view(
     mode: str,
     numbers: Optional[BudgetNumbers],
+    *,
     failure: Optional[str] = None,
     error: Optional[str] = None,
 ) -> BudgetView:
     """The rows the block shows in `mode` (block_mode).
 
-    `failure` is the EstimateView's failure: in a held mode a failed re-read
-    adds its line and Retry under the rows. `error` is the check's
-    validate_budget code, shown only under a field.
+    `failure` is the EstimateView's failure: its line, and Retry for FAILED,
+    show in every mode but INELIGIBLE (AC-1.8), under the rows of a held
+    mode. `error` is the check's validate_budget code, shown only under a
+    field. Both are keyword-only, so an argument added later cannot land in
+    either by position.
     """
     held = mode in (FREE, TOO_LARGE, FIELD)
-    failure_line = failure is not None and (held or mode in (KEY_REFUSED, FAILED))
+    failure_line = failure is not None and mode != INELIGIBLE
     field = mode == FIELD
     return BudgetView(
         recommended=held,
