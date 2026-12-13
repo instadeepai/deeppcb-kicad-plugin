@@ -222,6 +222,27 @@ class LoopTest(unittest.TestCase):
         # comes within 5 s, not at 60 s.
         self.assertLessEqual(self.first_tick([(5, "bump_window")]), 10)
 
+    def test_slow_tick_still_waits_the_interval(self):
+        # FR-4 (story 5 verification): each wait counts from the end of the
+        # last tick, as v1.3.0's did. A running board's read that takes 30 s
+        # (a dead network waits out the request timeout) is followed by the
+        # 5 s wait, not by the next read at once.
+        response = board_response("Running", (0,))
+        sync = Recorder(response).sync
+        sync.set_baseline(response.board)
+        clock = FakeClock()
+        ticks = []
+
+        def slow_tick():
+            ticks.append(clock.now - clock.start)
+            clock.now += 30
+
+        sync.tick = slow_tick
+        sync._is_cancelled = lambda: len(ticks) >= 2
+        with mock.patch.object(sync_module, "time", clock):
+            sync._loop()
+        self.assertEqual(ticks, [5, 40])
+
 
 class TickStampTest(unittest.TestCase):
     def test_tick_posts_the_stamp_taken_before_its_read(self):

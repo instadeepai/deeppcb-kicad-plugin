@@ -243,5 +243,8 @@ class SolutionSync:
                 time.sleep(1)
             if self._is_cancelled():
                 break
-            last_tick = time.time()
             self.tick()
+            # Each wait counts from the end of the last tick, as v1.3.0's did:
+            # a read that waits out the 30 s request timeout is followed by
+            # the interval, not by the next read at once.
+            last_tick = time.time()
