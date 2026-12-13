@@ -65,6 +65,18 @@ KEY_REFUSED_TEXT = "DeepPCB refused the API key. Check it under Settings."
 # AC-1.8: any other estimate failure (with Retry).
 ESTIMATE_FAILED_TEXT = "We couldn't load the run estimate."
 
+# AC-1.1, AC-1.3: the budget block's row labels. They end in a colon, as
+# every label/value row in the Status panel does ("Board Status:").
+RECOMMENDED_LABEL = "Recommended for this board:"
+BALANCE_LABEL = "Balance:"
+BUDGET_LABEL = "Budget (credits):"
+
+# Keyed by the failure kinds helpers/run_budget.py EstimateView holds.
+_ESTIMATE_FAILURES = {
+    "KEY_REFUSED": KEY_REFUSED_TEXT,
+    "FAILED": ESTIMATE_FAILED_TEXT,
+}
+
 # Keyed by the codes helpers/run_budget.py validate_budget returns;
 # OUT_OF_RANGE embeds the numbers, so range_error_text builds it.
 _BUDGET_ERRORS = {
@@ -136,3 +148,8 @@ def budget_error_text(code: str, minimum: Any, cap: Any) -> str:
     if code == "OUT_OF_RANGE":
         return range_error_text(minimum, cap)
     return _BUDGET_ERRORS[code]
+
+
+def estimate_failure_text(failure: Optional[str]) -> str:
+    """The AC-1.8 line for the failure an EstimateView holds; "" for none."""
+    return _ESTIMATE_FAILURES.get(failure, "")

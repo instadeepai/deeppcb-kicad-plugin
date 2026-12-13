@@ -222,6 +222,17 @@ class EstimateGate:
         """A 401 or 403: no automatic read on this key until it changes."""
         self._refused_key = api_key
 
+    def accept(self, api_key: Optional[str]) -> None:
+        """A read with this key succeeded, so DeepPCB takes the key again:
+        automatic reads on it resume."""
+        if api_key == self._refused_key:
+            self._refused_key = None
+
+    def on_key_change(self) -> None:
+        """Settings saved a key, the same one included: automatic reads
+        resume until a read with it is refused."""
+        self._refused_key = None
+
     def close(self) -> None:
         """The panel closed: no read goes out and no result applies (R-9)."""
         self._closed = True
@@ -254,8 +265,13 @@ class EstimateView:
         self.failure = None
 
     def on_failure(self, failure: str = FAILED) -> None:
+        """A failed read of kind `failure` (classify_estimate_error).
+
+        BOARD_UNREADABLE shows as FAILED: the read ended, and story 8 adds
+        the view for a board DeepPCB no longer has (DEV-9).
+        """
         self.fetching = False
-        self.failure = failure
+        self.failure = FAILED if failure == BOARD_UNREADABLE else failure
 
     def on_key_change(self) -> None:
         """The held estimate belongs to the old key's account."""
@@ -281,3 +297,58 @@ def start_enabled(
     if view.estimate is None or view.fetching or view.failed:
         return False
     return numbers.is_free or validation_ok
+
+
+def shows_retry(failure: Optional[str]) -> bool:
+    """Whether Retry shows beside the failure line (AC-1.8).
+
+    Only for FAILED: a refused key gets no Retry, since the fix is under
+    Settings.
+    """
+    return failure == FAILED
+
+
+@dataclass(frozen=True)
+class BudgetCheck:
+    """The field and Start Routing after one refresh of the block."""
+
+    # The text to write into the field; None keeps what it shows.
+    write: Optional[str]
+    # The whole credits Start sends; None for a free run or a failing budget.
+    credits: Optional[int]
+    # The validate_budget code to show under the field; None when the budget
+    # passes or the run is free.
+    error: Optional[str]
+    # Whether Start Routing is enabled (AC-1.11).
+    start: bool
+
+
+def check_budget(
+    numbers: Optional[BudgetNumbers],
+    view: EstimateView,
+    field: BudgetFieldState,
+    shown_text: str,
+    start_in_progress: bool,
+) -> BudgetCheck:
+    """The block's field, message and Start for the latest numbers (AC-1.4,
+    AC-1.10, AC-1.11).
+
+    `shown_text` is what the field shows now. The text the field will show
+    after the write is the one validated, so a kept typed budget is checked
+    against the new numbers. The panel enables Start from `start` and its
+    click sends `credits`, so the button and the click follow one rule.
+    """
+    if numbers is None:
+        return BudgetCheck(write=None, credits=None, error=None, start=False)
+    write = field.text_for(default_budget(numbers))
+    text = shown_text if write is None else write
+    credits, error = validate_budget(text, numbers.minimum, numbers.cap)
+    if numbers.is_free:
+        # A free run sends no budget and ignores the field (FR-2).
+        credits, error = None, None
+    return BudgetCheck(
+        write=write,
+        credits=credits,
+        error=error,
+        start=start_enabled(numbers, view, error is None, start_in_progress),
+    )

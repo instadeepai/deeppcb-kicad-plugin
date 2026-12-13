@@ -157,6 +157,26 @@ class FixedCopyTest(unittest.TestCase):
         )
         self.assertNotIn("unlock fee", formats.RUN_PAYS_TEXT)
 
+    def test_budget_block_labels(self):
+        # AC-1.1, AC-1.3: the spec's words, with the colon every Status
+        # panel label carries (DEV-15).
+        self.assertEqual(formats.RECOMMENDED_LABEL, "Recommended for this board:")
+        self.assertEqual(formats.BALANCE_LABEL, "Balance:")
+        self.assertEqual(formats.BUDGET_LABEL, "Budget (credits):")
+
+    def test_every_estimate_failure_has_its_line(self):
+        # AC-1.8: each failure kind an EstimateView holds maps to its line;
+        # no failure shows no line.
+        self.assertEqual(
+            formats.estimate_failure_text(run_budget.KEY_REFUSED),
+            formats.KEY_REFUSED_TEXT,
+        )
+        self.assertEqual(
+            formats.estimate_failure_text(run_budget.FAILED),
+            formats.ESTIMATE_FAILED_TEXT,
+        )
+        self.assertEqual(formats.estimate_failure_text(None), "")
+
 
 class FormatDateTest(unittest.TestCase):
     MONTHS = (

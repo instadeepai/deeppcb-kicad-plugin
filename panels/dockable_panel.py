@@ -314,21 +314,31 @@ class KiCadDockablePanel(wx.Panel):
                 pane.BestSize(best_size)
                 pane.MinSize(best_size)
                 if pane.IsFloating() and pane.frame:
-                    # Account for frame decorations (title bar, borders)
+                    # Grow only: a floating pane keeps the size the user gave
+                    # it, and grows when its content needs more room, so a
+                    # line that comes and goes as the user types never snaps
+                    # the pane back to its minimum.
                     current_frame_size = pane.frame.GetSize()
                     current_client_size = pane.frame.GetClientSize()
-                    decoration_width = (
-                        current_frame_size.width - current_client_size.width
+                    client_size = wx.Size(
+                        max(best_size.width, current_client_size.width),
+                        max(best_size.height, current_client_size.height),
                     )
-                    decoration_height = (
-                        current_frame_size.height - current_client_size.height
-                    )
-                    frame_size = wx.Size(
-                        best_size.width + decoration_width,
-                        best_size.height + decoration_height,
-                    )
-                    pane.FloatingSize(frame_size)
-                    pane.frame.SetClientSize(best_size)
+                    if client_size != current_client_size:
+                        # Account for frame decorations (title bar, borders)
+                        decoration_width = (
+                            current_frame_size.width - current_client_size.width
+                        )
+                        decoration_height = (
+                            current_frame_size.height - current_client_size.height
+                        )
+                        pane.FloatingSize(
+                            wx.Size(
+                                client_size.width + decoration_width,
+                                client_size.height + decoration_height,
+                            )
+                        )
+                        pane.frame.SetClientSize(client_size)
                 self._aui_mgr.Update()
 
     @classmethod

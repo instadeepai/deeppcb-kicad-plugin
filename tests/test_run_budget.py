@@ -18,6 +18,7 @@ from decimal import Decimal
 from module_loader import load
 
 contracts = load("helpers/contracts.py", "contracts")
+formats = load("helpers/formats.py", "formats")
 run_budget = load("helpers/run_budget.py", "run_budget")
 
 PENDING_BOARD = (
@@ -160,19 +161,30 @@ class BudgetFieldStateTest(unittest.TestCase):
 
     def test_survives_estimate_reload_and_revalidates(self):
         # AC-1.10, EC-2: a typed "30" stays when a reload moves the minimum
-        # to 35, and validation now fails it as out of range.
+        # to 35 and the default to 50, and the check now fails the typed
+        # text, not the default, as out of range.
         state = run_budget.BudgetFieldState()
+        view = loaded_view()
         state.on_status("Pending")
         state.on_user_text("30")
-        self.assertEqual(
-            run_budget.validate_budget("30", Decimal("27"), Decimal("5000")), (30, None)
-        )
+        kept = run_budget.check_budget(numbers(), view, state, "30", False)
+        self.assertEqual(kept, run_budget.BudgetCheck(None, 30, None, True))
         state.on_status("Pending")
-        self.assertIsNone(state.text_for(50))
-        self.assertEqual(
-            run_budget.validate_budget("30", Decimal("35"), Decimal("5000")),
-            (None, run_budget.OUT_OF_RANGE),
+        moved = run_budget.check_budget(
+            numbers(recommended="50", minimum="35"), view, state, "30", False
         )
+        self.assertEqual(
+            moved, run_budget.BudgetCheck(None, None, run_budget.OUT_OF_RANGE, False)
+        )
+
+    def test_untyped_field_follows_new_default(self):
+        # EC-2, AC-1.2: a field the user never typed in shows each new
+        # default as the numbers move.
+        state = run_budget.BudgetFieldState()
+        state.on_status("Pending")
+        self.assertEqual(state.text_for(45), "45")
+        state.on_status("Pending")
+        self.assertEqual(state.text_for(60), "60")
 
     def test_lowered_counts_as_typed(self):
         # AC-1.10, AC-2.4: "Lower the budget" writes its value once, then
@@ -237,6 +249,31 @@ class EstimateGateTest(unittest.TestCase):
         gate = run_budget.EstimateGate()
         gate.refuse("k1")
         self.assertIsNotNone(gate.begin("k2", automatic=True))
+
+    def test_success_lifts_refusal(self):
+        # FR-1: once a manual read with the refused key succeeds (Refresh,
+        # Retry), every Pending refresh reads the estimate again.
+        gate = run_budget.EstimateGate()
+        gate.refuse("k1")
+        token = gate.begin("k1", automatic=False)
+        self.assertEqual(gate.finish(token, "k1"), (True, False))
+        gate.accept("k1")
+        self.assertIsNotNone(gate.begin("k1", automatic=True))
+
+    def test_success_on_another_key_keeps_refusal(self):
+        # FR-1: a success on k2 says nothing about the refused k1.
+        gate = run_budget.EstimateGate()
+        gate.refuse("k1")
+        gate.accept("k2")
+        self.assertIsNone(gate.begin("k1", automatic=True))
+
+    def test_key_change_lifts_refusal(self):
+        # FR-1, EC-8: Settings saved a key, the refused one included, so
+        # automatic reads go out until that key is refused again.
+        gate = run_budget.EstimateGate()
+        gate.refuse("k1")
+        gate.on_key_change()
+        self.assertIsNotNone(gate.begin("k1", automatic=True))
 
     def test_closed_gate_refuses_begin(self):
         # FR-1, R-9: a closed panel sends no read and applies no result.
@@ -324,6 +361,27 @@ class ClassifyEstimateErrorTest(unittest.TestCase):
                     run_budget.classify_estimate_error(status, code), expected
                 )
 
+    def test_each_kind_shows_its_line_and_retry(self):
+        # AC-1.8: a refused key shows its line with no Retry; any other
+        # failure shows the failure line with Retry, BoardNotFound included
+        # until story 8 (DEV-9); a loaded estimate shows neither.
+        cases = (
+            ((401, None), formats.KEY_REFUSED_TEXT, False),
+            ((403, None), formats.KEY_REFUSED_TEXT, False),
+            ((404, "Board.Errors.BoardNotFound"), formats.ESTIMATE_FAILED_TEXT, True),
+            ((404, None), formats.ESTIMATE_FAILED_TEXT, True),
+            ((503, None), formats.ESTIMATE_FAILED_TEXT, True),
+        )
+        for (status, code), line, retry in cases:
+            with self.subTest(status=status, code=code):
+                view = loaded_view()
+                view.on_failure(run_budget.classify_estimate_error(status, code))
+                self.assertEqual(formats.estimate_failure_text(view.failure), line)
+                self.assertEqual(run_budget.shows_retry(view.failure), retry)
+        view = loaded_view()
+        self.assertEqual(formats.estimate_failure_text(view.failure), "")
+        self.assertFalse(run_budget.shows_retry(view.failure))
+
 
 class StartEnabledTest(unittest.TestCase):
     def test_rule(self):
@@ -348,6 +406,72 @@ class StartEnabledTest(unittest.TestCase):
         self.assertTrue(
             run_budget.start_enabled(numbers(is_free=True), view, False, False)
         )
+
+
+class CheckBudgetTest(unittest.TestCase):
+    """The one check the panel enables Start from and its click sends."""
+
+    def setUp(self):
+        self.field = run_budget.BudgetFieldState()
+        self.field.on_status("Pending")
+
+    def test_loading_writes_nothing_and_keeps_start_off(self):
+        # FR-1, AC-1.8: no numbers yet, so no default, no message, Start off.
+        check = run_budget.check_budget(None, loaded_view(), self.field, "", False)
+        self.assertEqual(check, run_budget.BudgetCheck(None, None, None, False))
+
+    def test_default_is_written_and_sent(self):
+        # AC-1.2, AC-1.11, FR-2: the first refresh writes the default, and
+        # Start sends it as whole credits.
+        check = run_budget.check_budget(numbers(), loaded_view(), self.field, "", False)
+        self.assertEqual(check, run_budget.BudgetCheck("45", 45, None, True))
+        self.assertIsInstance(check.credits, int)
+
+    def test_failing_text_turns_start_off(self):
+        # AC-1.4, AC-1.11: the typed text decides, in message order.
+        self.field.on_user_text("12.5")
+        check = run_budget.check_budget(
+            numbers(), loaded_view(), self.field, "12.5", False
+        )
+        self.assertEqual(
+            check, run_budget.BudgetCheck(None, None, run_budget.NOT_WHOLE, False)
+        )
+
+    def test_lowered_value_is_the_one_checked(self):
+        # AC-1.10: the value "Lower the budget" writes is validated and sent,
+        # not the stale text the field still shows.
+        self.field.on_user_text("abc")
+        self.field.set_lowered(40)
+        check = run_budget.check_budget(
+            numbers(), loaded_view(), self.field, "abc", False
+        )
+        self.assertEqual(check, run_budget.BudgetCheck("40", 40, None, True))
+
+    def test_free_run_sends_no_budget(self):
+        # FR-2, AC-1.11: a free run shows no message, sends no credits and
+        # starts whatever the field holds.
+        self.field.on_user_text("abc")
+        check = run_budget.check_budget(
+            numbers(is_free=True),
+            loaded_view(estimate(FREE_ESTIMATE)),
+            self.field,
+            "abc",
+            False,
+        )
+        self.assertEqual(check, run_budget.BudgetCheck(None, None, None, True))
+
+    def test_start_follows_the_estimate_and_the_start_in_progress(self):
+        # AC-1.11: a valid budget still waits for a loaded estimate, and
+        # never starts twice.
+        view = loaded_view()
+        view.on_begin()
+        check = run_budget.check_budget(numbers(), view, self.field, "45", False)
+        self.assertFalse(check.start)
+        self.assertEqual(check.credits, 45)
+        check = run_budget.check_budget(
+            numbers(), loaded_view(), self.field, "45", True
+        )
+        self.assertFalse(check.start)
 
 
 if __name__ == "__main__":

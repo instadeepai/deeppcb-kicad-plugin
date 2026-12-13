@@ -23,6 +23,7 @@ from typing import Callable, Optional
 from .client import DeepPCBClient
 
 # Everything except STARTED and NOT_RUNNING_YET means nothing was submitted.
+# Unreached until story 4 maps the server's balance refusal to it.
 INSUFFICIENT_CREDITS = "insufficient_credits"
 SUBMIT_FAILED = "submit_failed"
 NOT_RUNNING_YET = "not_running_yet"
